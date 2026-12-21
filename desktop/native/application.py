@@ -84,6 +84,18 @@ def open_notice_request(request, origin, make_page):
     return True
 
 
+def add_drive_menu(window, profile):
+    def open_drive():
+        from .drive_dialog import show_drive
+
+        show_drive(window, profile)
+
+    window.drive = None
+    action = window.menuBar().addAction("Google Drive…")
+    action.triggered.connect(open_drive)
+    return action
+
+
 def run(*, offer_import=False):
     os.umask(0o077)
     root = configuration()
@@ -223,6 +235,7 @@ def run(*, offer_import=False):
             self.timer.start()
             action = self.menuBar().addAction("Backup and recovery…")
             action.triggered.connect(self.open_maintenance)
+            add_drive_menu(self, profile)
             self.view.setUrl(QUrl(backend.origin + "/"))
 
         def open_maintenance(self):
@@ -354,6 +367,8 @@ def run(*, offer_import=False):
     finally:
         for number, handler in old_signals.items():
             signal.signal(number, handler)
+        if window.drive is not None:
+            window.drive.shutdown()
         backend.stop()
         # Destroy pages before the profile and retain the lock through Qt teardown.
         from shiboken6 import delete
