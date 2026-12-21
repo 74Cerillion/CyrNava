@@ -18,7 +18,7 @@ from urllib.parse import parse_qs, urlencode, urlsplit
 from urllib.request import ProxyHandler, Request, build_opener
 
 try:
-    from PySide6.QtCore import QUrl
+    from PySide6.QtCore import QTimer, QUrl
     from PySide6.QtGui import QDesktopServices
     from PySide6.QtWidgets import QApplication, QFileDialog, QMainWindow, QMessageBox
 except ModuleNotFoundError as error:
@@ -379,6 +379,76 @@ class DriveTests(unittest.TestCase):
         self.app.processEvents()
         return dialog
 
+    def test_forget_unavailable_grant_requires_consent(self):
+        self.connect()
+        key = (self.connection.keyring.profile, "grant:" + self.connection.grant)
+        del self.keys[key]
+        old_client = self.connection.custom
+        d = self.dialog()
+        calls = len(self.server.calls)
+
+        def capture(widget, name):
+            output = os.getenv("CYRNAVA_QT_TEST_IMAGES")
+            if output:
+                widget.grab().save(str(Path(output) / (name + ".png")))
+
+        with patch.object(
+            auth.Keyring, "run", side_effect=auth.DriveError(auth.NO_GRANT)
+        ):
+            d.connect_button.click()
+            self.wait_for(lambda: d.job is None)
+        self.assertIn("credential not found", d.feedback.text())
+        self.assertTrue(d.forget_button.isVisible())
+        capture(d, "grant-missing")
+        messages = []
+
+        def decline():
+            box = self.app.activeModalWidget()
+            messages.append(box.text())
+            capture(box, "forget-confirmation")
+            box.reject()
+
+        QTimer.singleShot(50, decline)
+        d.forget_button.click()
+        self.assertIn("will not revoke", messages[0])
+        self.assertEqual(auth.Connection(self.root).grant, self.connection.grant)
+        with (
+            patch.object(d, "ask", return_value=True),
+            patch.object(auth.Keyring, "run") as vault,
+        ):
+            d.forget_button.click()
+            self.wait_for(lambda: d.job is None)
+            vault.assert_not_called()
+        restored = auth.Connection(self.root)
+        self.assertFalse(restored.grant)
+        self.assertEqual(restored.custom, old_client)
+        self.assertTrue(d.import_button.isEnabled())
+        self.assertFalse(d.forget_button.isVisible())
+        self.assertFalse(d.connection.access or d.connection.identity)
+        self.assertIn("No Google revocation", d.feedback.text())
+        self.assertEqual(len(self.server.calls), calls)
+        capture(d, "local-account-cleared")
+
+    def test_locked_disconnect_then_local_forget(self):
+        self.connect()
+        d = self.dialog()
+        calls = len(self.server.calls)
+        items = self.keys.copy()
+        with patch.object(
+            auth.Keyring, "run", side_effect=auth.DriveError(auth.LOCKED)
+        ):
+            d.disconnect_button.click()
+            self.wait_for(lambda: d.job is None)
+            self.assertIn("locked", d.feedback.text())
+            self.assertTrue(auth.Connection(self.root).grant)
+            self.assertTrue(d.forget_button.isVisible())
+            with patch.object(d, "ask", return_value=True):
+                d.forget_button.click()
+                self.wait_for(lambda: d.job is None)
+        self.assertEqual(self.keys, items)
+        self.assertFalse(auth.Connection(self.root).grant)
+        self.assertEqual(len(self.server.calls), calls)
+
     def test_native_dialog(self):
         def screenshot(name):
             self.app.processEvents()
@@ -592,6 +662,19 @@ class DriveTests(unittest.TestCase):
 
 
 class KeyringTests(unittest.TestCase):
+    def test_empty_lookup_distinct_from_service_failure(self):
+        keyring = auth.Keyring(Path("/synthetic"))
+        for stderr, expected in [(b"", auth.NO_GRANT), (ERROR.encode(), auth.LOCKED)]:
+            with patch.object(
+                subprocess,
+                "run",
+                return_value=subprocess.CompletedProcess([], 1, b"", stderr),
+            ):
+                with self.assertRaises(auth.DriveError) as caught:
+                    keyring.run("lookup", "grant:mock")
+                self.assertEqual(str(caught.exception), expected)
+                self.assertNotIn(ERROR, str(caught.exception))
+
     def test_missing_locked_and_private_pipes(self):
         keyring = auth.Keyring(Path("/synthetic"))
         with patch.object(subprocess, "run", side_effect=FileNotFoundError):

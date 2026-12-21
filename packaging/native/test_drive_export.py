@@ -308,6 +308,161 @@ class ExportTests(unittest.TestCase):
         self.assertEqual(len(self.remote.files), 8)
         self.assertEqual(self.remote.ids, 8)
 
+    def reserve_note(self):
+        key = "note:" + self.other["id"]
+        original = self.remote.exchange
+
+        def interrupt(url, *args, **kwargs):
+            if "uploadType=multipart" in url:
+                return self.remote.reply(503)
+            return original(url, *args, **kwargs)
+
+        with patch.object(client, "exchange", interrupt):
+            with self.assertRaisesRegex(DriveError, "interrupted"):
+                self.export("note", self.other["id"])
+        record = self.state().objects[key]
+        self.assertFalse(record["version"])
+        self.assertNotIn(record["id"], self.remote.files)
+        self.other.update(revision=2, title="Revised note")
+        return key, record["id"]
+
+    def test_interrupted_changed_note_reuses_id(self):
+        key, reserved = self.reserve_note()
+        self.assertIn("1 new", self.export("note", self.other["id"]))
+        self.assertEqual(self.state().objects[key]["id"], reserved)
+        self.assertEqual(self.state().objects[key]["revision"], 2)
+        self.assertIn(b"Revised note", self.remote.bodies[reserved])
+        self.assertIn("1 unchanged", self.export("note", self.other["id"]))
+        self.assertEqual(self.remote.ids, 2)
+        self.assertFalse(self.state().pending)
+
+    def test_delayed_original_commit_survives_changed_save(self):
+        def interrupt(meta, cancel):
+            if meta["mimeType"] == "text/markdown":
+                cancel.set()
+
+        self.remote.on_commit = interrupt
+        with self.assertRaisesRegex(DriveError, "cancelled"):
+            self.export("note", self.other["id"])
+        self.cancel.clear()
+        self.remote.on_commit = None
+        self.other.update(revision=2, title="Later revision")
+        key = "note:" + self.other["id"]
+        reserved = self.state().objects[key]["id"]
+        before = deepcopy(self.remote.files)
+        self.remote.calls.clear()
+        with self.assertRaisesRegex(client.Conflict, "Local update pending"):
+            self.export("note", self.other["id"])
+        self.assertEqual(self.remote.files, before)
+        self.assertTrue(self.state().objects[key]["version"])
+        self.assertEqual(self.state().objects[key]["id"], reserved)
+        self.assertTrue(all(m == "GET" for m, _ in self.remote.calls))
+
+    def test_delayed_retry_and_pin_interruption(self):
+        key, reserved = self.reserve_note()
+        self.remote.on_commit = lambda _, cancel: cancel.set()
+        with self.assertRaisesRegex(DriveError, "cancelled"):
+            self.export("note", self.other["id"])
+        self.cancel.clear()
+        self.remote.on_commit = None
+        self.other.update(revision=3, title="Even later")
+        pin = self.state().pin
+        original = engine.atomic
+
+        def fail_pin(path, value):
+            if path == pin:
+                raise OSError
+            original(path, value)
+
+        with patch.object(engine, "atomic", fail_pin):
+            with self.assertRaises(OSError):
+                self.export("note", self.other["id"])
+        with self.assertRaisesRegex(client.Conflict, "Local update pending"):
+            self.export("note", self.other["id"])
+        self.assertEqual(self.state().objects[key]["revision"], 2)
+        self.assertEqual(self.state().objects[key]["id"], reserved)
+        self.assertEqual(self.remote.ids, 2)
+
+    def test_ambiguous_reservation_does_not_allocate_again(self):
+        key, reserved = self.reserve_note()
+        self.remote.errors = [503] * 3
+        with self.assertRaisesRegex(DriveError, "connection"):
+            self.export("note", self.other["id"])
+        original = self.remote.exchange
+
+        def collision(url, *args, **kwargs):
+            if "uploadType=multipart" in url:
+                return self.remote.reply(409)
+            return original(url, *args, **kwargs)
+
+        with patch.object(client, "exchange", collision):
+            with self.assertRaisesRegex(DriveError, "unconfirmed"):
+                self.export("note", self.other["id"])
+        self.assertEqual(self.state().objects[key]["id"], reserved)
+        self.assertFalse(self.state().objects[key]["version"])
+        self.assertEqual(self.remote.ids, 2)
+        self.assertNotIn(reserved, self.remote.files)
+
+    def test_conflict_precedence_and_missing_confirmed_id(self):
+        self.export("note", self.other["id"])
+        item = self.remote.item("note:" + self.other["id"])
+        self.other["revision"] = 2
+        self.remote.calls.clear()
+        item["version"] = "9"
+        with self.assertRaisesRegex(client.Conflict, "Remote change"):
+            self.export("note", self.other["id"])
+        del self.remote.files[item["id"]]
+        with self.assertRaisesRegex(client.Conflict, "missing or inaccessible"):
+            self.export("note", self.other["id"])
+        self.assertTrue(all(m == "GET" for m, _ in self.remote.calls))
+
+    def test_status_screens_and_safe_retry(self):
+        key, reserved = self.reserve_note()
+        d = self.dialog()
+
+        def capture(name):
+            self.app.processEvents()
+            output = os.getenv("CYRNAVA_QT_TEST_IMAGES")
+            if output:
+                self.assertTrue(d.grab().save(str(Path(output) / (name + ".png"))))
+
+        def attempt():
+            d.preview_button.click()
+            self.wait(d)
+            d.run_button.click()
+            self.wait(d)
+
+        self.assertIn("Interrupted", d.export_status.text())
+        capture("interrupted")
+        d.scopes["note"].click()
+        self.wait(d)
+        d.items.setCurrentIndex(d.items.findData(self.other["id"]))
+        with patch.object(d, "ask", return_value=True):
+            attempt()
+            self.assertIn("complete", d.export_status.text())
+            self.other["revision"] = 3
+            attempt()
+            self.assertIn("Local update pending", d.export_status.text())
+            capture("local-pending")
+            self.remote.files[reserved]["version"] = "10"
+            attempt()
+            self.assertIn("Remote change", d.export_status.text())
+            capture("remote-change")
+            del self.remote.files[reserved]
+            attempt()
+            self.assertIn("missing or inaccessible", d.export_status.text())
+            capture("missing-object")
+            self.remote.errors = [503] * 3
+            attempt()
+            self.assertIn("connection failed", d.export_status.text())
+            capture("offline")
+            self.remote.errors = [401, 401]
+            with patch.object(self.c, "refresh"):
+                attempt()
+            self.assertIn("revoked", d.export_status.text())
+            capture("auth-failure")
+        self.assertEqual(self.remote.ids, 2)
+
     def test_retry_exhaustion_then_restart(self):
         self.remote.fail_create = True
         with self.assertRaisesRegex(DriveError, "unconfirmed"):

@@ -109,7 +109,12 @@ class DriveDialog(QDialog):
 
         self.advanced = button("Advanced Configuration", self.toggle_config)
         self.advanced.setCheckable(True)
-        layout.addWidget(self.advanced, alignment=Qt.AlignmentFlag.AlignLeft)
+        settings = QHBoxLayout()
+        settings.addWidget(self.advanced)
+        self.forget_button = button("Forget local account…", self.forget_account)
+        settings.addWidget(self.forget_button)
+        settings.addStretch()
+        layout.addLayout(settings)
         self.panel = QGroupBox("OAuth application")
         panel = QVBoxLayout(self.panel)
         self.registration = label("")
@@ -220,6 +225,12 @@ class DriveDialog(QDialog):
             try:
                 state = Manifest(self.profile, c.grant)
                 state.read()
+                if any(not record["version"] for record in state.objects.values()) and (
+                    self.export_status.text() == "No export in progress."
+                ):
+                    self.export_status.setText(
+                        "Interrupted export. Preview the affected scope to resume."
+                    )
                 if state.last:
                     self.last_export.setText(
                         "Last successful export · "
@@ -390,6 +401,7 @@ class DriveDialog(QDialog):
         )
         self.connect_button.setEnabled(not busy)
         self.switch_button.setEnabled(saved and not busy)
+        self.forget_button.setVisible(saved and not connected and not busy)
         self.disconnect_button.setEnabled(saved and not self.pending_disconnect)
         self.cancel_button.setEnabled(busy and not self.pending_disconnect)
         self.import_button.setEnabled(not saved and not busy)
@@ -470,6 +482,22 @@ class DriveDialog(QDialog):
             ),
             "Choose your Google account in the system browser. Waiting for consent…",
         )
+
+    def forget_account(self):
+        if self.job or not self.connection.grant:
+            return
+        if self.ask(
+            "Forget local Google account?",
+            "Clear this profile’s account association only?\n\n"
+            "This will not revoke Google access or remove keyring items. "
+            "Drive files, export mappings and the OAuth client will be kept. "
+            "Remove access separately in Google Account → Connections.",
+        ):
+            self.start(
+                lambda job: self.connection.forget_account(),
+                "Clearing local association…",
+                cancellable=False,
+            )
 
     def disconnect(self):
         if self.job:

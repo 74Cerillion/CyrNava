@@ -36,8 +36,10 @@ from app.drive_markdown import Screenshot, portable_stem, render_note, screensho
 ROOT = "root:workspace"
 ROOT_NAME = "CyrNava Exports"
 CHANGED = "Local item changed. Preview again to include the latest save."
-DRIFT = "Drive item changed or missing. Original preserved. Check Drive."
-BLOCKED = "Local change needs an update. Existing Drive copy preserved."
+DRIFT = "Remote change detected. Drive content preserved. Review in Drive."
+MISSING = "Drive item missing or inaccessible. Check the trash and account access."
+BLOCKED = "Local update pending. Existing Drive copy preserved."
+INTERRUPTED = "Export interrupted. Upload unconfirmed. Retry with the reserved ID."
 PRIVATE = "Destination is shared, moved or inaccessible. Check My Drive."
 DAMAGED = "Export state missing or invalid. Use Recover mappings before retrying."
 UNPAIRED = "Cannot verify all original IDs. Restore export state before retrying."
@@ -179,11 +181,17 @@ class Manifest:
             if pin != inventory_hash(objects):
                 pending = data["reservation"]
                 previous = {k: r for k, r in objects.items() if k != pending}
-                if (
-                    not pending
-                    or objects[pending]["version"]
-                    or (inventory_hash(previous) if previous else "") != pin
-                ):
+                if not pending:
+                    raise ValueError
+                # A delayed create can confirm a different journalled revision
+                # of the same ID. Only that fingerprint may differ from the pin.
+                if data.get("replaces") and objects[pending]["version"]:
+                    previous[pending] = dict(
+                        objects[pending], fingerprint=data["replaces"]
+                    )
+                elif objects[pending]["version"]:
+                    raise ValueError
+                if (inventory_hash(previous) if previous else "") != pin:
                     raise ValueError
                 atomic(self.pin, inventory_hash(objects))
             self.objects = objects
@@ -203,7 +211,7 @@ class Manifest:
     def load_pin(self):
         return read_state(self.pin)
 
-    def save(self, reservation=""):
+    def save(self, reservation="", *, replaces=""):
         data = dict(
             format=1,
             partition=self.partition,
@@ -212,6 +220,7 @@ class Manifest:
             objects=self.objects,
             pending=self.pending,
             reservation=reservation,
+            replaces=replaces,
             renderer=RENDERER,
         )
         # Canonical order is also used when reading back the file.
@@ -239,7 +248,7 @@ def private(item):
 
 def verify(item, partition, key, record):
     if not item:
-        raise Conflict(DRIFT)
+        raise Conflict(MISSING)
     private(item)
     tags = item.get("appProperties", {})
     actual = fingerprint(
@@ -422,6 +431,31 @@ class Export:
             verify(self.drive.get(parent), self.state.partition, key, record)
             parent = record["parent"]
 
+    def reconcile(self, key, record, item):
+        """Only acknowledge one of the exact payloads proposed for this ID."""
+        if record["version"]:
+            verify(item, self.state.partition, key, record)
+            return
+        if item is None:
+            return
+        private(item)
+        previous = record["fingerprint"]
+        actual = item.get("appProperties", {}).get("cyrHash")
+        candidate = record.copy()
+        attempts = candidate.pop("attempts", {})
+        if actual != previous:
+            if actual not in attempts:
+                raise Conflict(DRIFT)
+            candidate.update(attempts[actual], fingerprint=actual)
+        verify(item, self.state.partition, key, candidate)
+        candidate["version"] = item["version"]
+        record.clear()
+        record.update(candidate)
+        if actual == previous:
+            self.state.save()
+        else:
+            self.state.save(reservation=key, replaces=previous)
+
     def ensure(self, key, name, parent, mime, body=None, revision=0, guard=None):
         """Reserve once and verify committed bytes before advancing."""
         self.drive.guard()
@@ -432,16 +466,20 @@ class Export:
         expected = fingerprint(identifier, name, parent, mime, checksum, revision)
         if record:
             item = self.drive.get(identifier)
-            if item or record["version"]:
-                verify(item, state.partition, key, record)
-                if not record["version"]:
-                    record["version"] = item["version"]
-                    state.save()
+            self.reconcile(key, record, item)
+            if item:
                 if record["fingerprint"] != expected:
                     raise Conflict(BLOCKED)
                 return item, False
-            if record["fingerprint"] != expected:
-                raise Conflict(BLOCKED)
+            # A 404 does not prove absence. Retry CREATE only, with the
+            # original ID, and retain evidence for any delayed earlier result.
+            if record["fingerprint"] != expected and expected not in record.get(
+                "attempts", {}
+            ):
+                record.setdefault("attempts", {})[expected] = dict(
+                    parent=parent, revision=revision, sha256=checksum
+                )
+                state.save()
         else:
             if identifier in self.ids:
                 raise Conflict(DRIFT)
@@ -484,13 +522,13 @@ class Export:
                 pass
             item = self.drive.get(identifier)
             if item:
-                verify(item, state.partition, key, record)
-                record["version"] = item["version"]
-                state.save()
+                self.reconcile(key, record, item)
+                if record["fingerprint"] != expected:
+                    raise Conflict(BLOCKED)
                 return item, True
             if attempt < 2:
                 backoff(self.drive.cancel, attempt)
-        raise DriveError("Upload unconfirmed. Retry to reconcile the reserved ID.")
+        raise DriveError(INTERRUPTED)
 
     def image(self, asset, note_id):
         mime, body = self.local.read(
@@ -516,7 +554,12 @@ class Export:
         if mapped and (
             mapped["revision"] != note.revision or mapped["parent"] != parent
         ):
-            raise Conflict(BLOCKED)
+            # Resolve prior commits before uploading assets for a changed note.
+            self.reconcile("note:" + key, mapped, self.drive.get(mapped["id"]))
+            if mapped["version"] and (
+                mapped["revision"] != note.revision or mapped["parent"] != parent
+            ):
+                raise Conflict(BLOCKED)
         names = [name for _, name in path]
         images = {}
         # Check every referenced asset before creating any note-specific objects.
@@ -691,6 +734,9 @@ class Export:
         state.save()
         result = f"{len(created)} new · {len(skipped)} unchanged"
         if issues:
-            key, reason = issues[0]
-            raise Conflict(f"{result} · {len(issues)} pending. {key[:8]}: {reason}")
+            reasons = {}
+            for key, reason in issues:
+                reasons.setdefault(reason, key[:8])
+            details = "\n".join(f"{key} · {reason}" for reason, key in reasons.items())
+            raise Conflict(f"{result} · {len(issues)} pending\n{details}")
         return "Export complete · " + result

@@ -29,6 +29,10 @@ INVALID = (
     "Choose an unmodified Google Desktop app client JSON, not a token or web client."
 )
 LOCKED = "Keyring locked or unavailable. Unlock GNOME Keyring and retry."
+NO_GRANT = (
+    "Saved credential not found. Retry after unlocking or forget the local account."
+)
+NO_CLIENT = "Saved client not found. Unlock the keyring or import the client again."
 RECONNECT = "Authorization expired or revoked. Disconnect, then reconnect Google Drive."
 OFFLINE = "Google did not respond successfully. Check your connection and retry."
 CANCELLED = "Authorization cancelled."
@@ -117,7 +121,7 @@ class Keyring:
                 args,
                 input=(value or "").encode(),
                 stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL,
+                stderr=subprocess.PIPE if action == "lookup" else subprocess.DEVNULL,
                 timeout=8,
                 check=False,
             )
@@ -127,8 +131,16 @@ class Keyring:
             ) from None
         except (OSError, subprocess.TimeoutExpired):
             raise DriveError(LOCKED) from None
+        # secret-tool reports a lookup miss silently. A locked collection may
+        # also hide the item. Never infer revocation or discard the selector.
+        if (
+            action == "lookup"
+            and result.returncode == 1
+            and not result.stdout
+            and not result.stderr
+        ):
+            raise DriveError(NO_GRANT if item.startswith("grant:") else NO_CLIENT)
         if result.returncode or (action == "lookup" and not result.stdout):
-            # Missing item and unavailable collection may coincide.
             raise DriveError(LOCKED)
         return result.stdout.decode()
 
@@ -527,6 +539,12 @@ class Connection:
         if time.monotonic() + 60 >= self.expiry:
             self.refresh(cancel)
         return self.access
+
+    def forget_account(self):
+        """Explicit local recovery, independent of Secret Service and Google."""
+        self.save(self.custom, "", self.mask)
+        self.forget()
+        return "Local association cleared. No Google revocation attempted. " + REMOTE
 
     def disconnect(self, cancel):
         self.forget()

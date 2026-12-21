@@ -15,8 +15,8 @@ FIELDS = (
     "ownedByMe,trashed,shared,webViewLink"
 )
 FOLDER = "application/vnd.google-apps.folder"
-STOPPED = "Export cancelled. Preview again to resume."
-RETRY = "Drive is busy or offline. Check the connection and retry."
+STOPPED = "Export cancelled. Preview again to resume interrupted work."
+RETRY = "Drive connection failed or busy. Check the network and retry."
 ACCOUNT = "Account changed. Preview again with the intended account."
 
 
