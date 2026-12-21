@@ -138,8 +138,10 @@ def check(cancel):
         raise DriveError(CANCELLED)
 
 
-def request(url, cancel, *, form=None, bearer=None, timeout=15000):
-    """One worker-local HTTPS exchange. Never follow redirects or retain cookies."""
+def exchange(
+    url, cancel, *, bearer=None, body=None, headers=None, method="GET", timeout=15000
+):
+    """One bounded Google request, without redirects or retained cookies."""
     check(cancel)
     manager = QNetworkAccessManager()
     req = QNetworkRequest(QUrl(url))
@@ -149,9 +151,12 @@ def request(url, cancel, *, form=None, bearer=None, timeout=15000):
     )
     if bearer:
         req.setRawHeader(b"Authorization", b"Bearer " + bearer.encode("ascii"))
-    if form is not None:
-        req.setRawHeader(b"Content-Type", b"application/x-www-form-urlencoded")
-        reply = manager.post(req, urlencode(form).encode())
+    for name, value in (headers or {}).items():
+        req.setRawHeader(name.encode("ascii"), value.encode("ascii"))
+    if method == "POST":
+        reply = manager.post(req, body)
+    elif method == "PUT":
+        reply = manager.put(req, body)
     else:
         reply = manager.get(req)
     loop = QEventLoop()
@@ -177,10 +182,24 @@ def request(url, cancel, *, form=None, bearer=None, timeout=15000):
     status = reply.attribute(QNetworkRequest.Attribute.HttpStatusCodeAttribute)
     if reply.bytesAvailable() > 65536:
         raise DriveError(OFFLINE)
-    try:
-        data = json.loads(
-            bytes(reply.readAll()) or b"{}", object_pairs_hook=unique_keys
+    if not status or (
+        200 <= status < 300 and reply.error() != reply.NetworkError.NoError
+    ):
+        raise DriveError(OFFLINE)
+    return status, bytes(reply.readAll()), bytes(reply.rawHeader("Location"))
+
+
+def request(url, cancel, *, form=None, bearer=None, timeout=15000):
+    options = {}
+    if form is not None:
+        options = dict(
+            method="POST",
+            body=urlencode(form).encode(),
+            headers={"Content-Type": "application/x-www-form-urlencoded"},
         )
+    status, raw, _ = exchange(url, cancel, bearer=bearer, timeout=timeout, **options)
+    try:
+        data = json.loads(raw or b"{}", object_pairs_hook=unique_keys)
         if not isinstance(data, dict):
             raise ValueError
     except (ValueError, RecursionError):
@@ -191,7 +210,7 @@ def request(url, cancel, *, form=None, bearer=None, timeout=15000):
         raise DriveError(
             "Access refused. Check Drive API access and the test user list."
         )
-    if status != 200 or reply.error() != reply.NetworkError.NoError:
+    if status != 200:
         raise DriveError(OFFLINE)
     return data
 

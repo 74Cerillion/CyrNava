@@ -160,13 +160,14 @@ class AssetStore:
             "url": f"/api/assets/{identifier}",
         }
 
-    def retrieve(self, identifier):
+    def retrieve(self, identifier, *, note_id=None):
         with self.database.connect() as connection:
             row = connection.execute(
                 "SELECT * FROM assets WHERE id = ?", (identifier,)
             ).fetchone()
             if (
                 row is None
+                or (note_id is not None and row["note_id"] != note_id)
                 or row["disk_path"] != identifier
                 or row["mime_type"] not in FORMATS.values()
             ):

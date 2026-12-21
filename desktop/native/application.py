@@ -84,11 +84,11 @@ def open_notice_request(request, origin, make_page):
     return True
 
 
-def add_drive_menu(window, profile):
+def add_drive_menu(window, profile, backend=None):
     def open_drive():
         from .drive_dialog import show_drive
 
-        show_drive(window, profile)
+        show_drive(window, profile, backend)
 
     window.drive = None
     action = window.menuBar().addAction("Google Drive…")
@@ -235,7 +235,7 @@ def run(*, offer_import=False):
             self.timer.start()
             action = self.menuBar().addAction("Backup and recovery…")
             action.triggered.connect(self.open_maintenance)
-            add_drive_menu(self, profile)
+            add_drive_menu(self, profile, backend)
             self.view.setUrl(QUrl(backend.origin + "/"))
 
         def open_maintenance(self):

@@ -1,14 +1,19 @@
 """Deterministic Markdown for a saved note. No filesystem or network access."""
 
+from __future__ import annotations
+
 import re
 import unicodedata
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 from urllib.parse import quote, urlsplit
 from uuid import UUID
 
 from app.documents import CONTRACT, validate_document
-from app.models import Note
+
+if TYPE_CHECKING:
+    from app.models import Note
 
 _EXTENSIONS = {"image/png": "png", "image/jpeg": "jpg", "image/webp": "webp"}
 

@@ -51,6 +51,8 @@ def test_upload_retrieve_metadata_and_unique_ids(client, database_path, fmt, mim
     assert upload(client, owner["id"], data, mime).json()["id"] != asset["id"]
     received = client.get(asset["url"])
     assert received.status_code == 200
+    assert client.get(asset["url"], params={"note_id": owner["id"]}).status_code == 200
+    assert client.get(asset["url"], params={"note_id": uuid4()}).status_code == 404
     assert received.headers["content-type"] == mime
     assert received.headers["x-content-type-options"] == "nosniff"
     assert "sandbox" in received.headers["content-security-policy"]

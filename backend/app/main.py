@@ -309,9 +309,11 @@ def create_app(
                 raise HTTPException(503, "Local image storage unavailable") from None
 
     @application.get("/api/assets/{asset_id}")
-    def get_asset(asset_id: UUID, request: Request):
+    def get_asset(asset_id: UUID, request: Request, note_id: UUID | None = None):
         try:
-            data, mime = request.app.state.assets.retrieve(str(asset_id))
+            data, mime = request.app.state.assets.retrieve(
+                str(asset_id), note_id=str(note_id) if note_id else None
+            )
         except (FileNotFoundError, PermissionError):
             raise HTTPException(404, "Image unavailable on this computer") from None
         except OSError:

@@ -6,6 +6,7 @@ import time
 from PySide6.QtCore import Qt, QThread, QTimer, QUrl, Signal, Slot
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
+    QComboBox,
     QDialog,
     QFileDialog,
     QGroupBox,
@@ -18,14 +19,18 @@ from PySide6.QtWidgets import (
 )
 
 from .drive_auth import CANCELLED, Connection, DriveError
+from .drive_export import DAMAGED, ROOT, Export, Manifest
 
 
 class Job(QThread):
+    progress = Signal(str)
     browser = Signal(str)
 
     def __init__(self, operation, parent):
         super().__init__(parent)
         self.operation = operation
+        self.export_kind = ""
+        self.result = None
         self.cancel = threading.Event()
         self.message = ""
         self.failed = False
@@ -39,7 +44,9 @@ class Job(QThread):
         except Exception:  # noqa: BLE001 - never expose OS, keyring or server details
             self.failed = True
             self.message = (
-                "Connection failed. Check profile storage and keyring, then retry."
+                "Export stopped. Check local storage and retry."
+                if self.export_kind
+                else "Connection failed. Check profile storage and keyring, then retry."
             )
 
 
@@ -59,9 +66,14 @@ def button(text, action):
 
 
 class DriveDialog(QDialog):
-    def __init__(self, parent, connection):
+    def __init__(self, parent, connection, profile=None, backend=None):
         super().__init__(parent)
         self.connection = connection
+        self.profile = profile
+        self.backend = backend
+        self.scope = ""
+        self.export_grant = None
+        self.plan = None
         self.job = None
         self.pending_disconnect = False
         self.launch_failed = False
@@ -119,20 +131,52 @@ class DriveDialog(QDialog):
 
         self.exports = QGroupBox("Markdown export · Saved revisions only")
         export = QVBoxLayout(self.exports)
+        self.scopes = {}
         scopes = QHBoxLayout()
-        for scope in ("Individual note", "Folder", "Entire workspace"):
-            scopes.addWidget(QRadioButton(scope))
+        for code, title in (
+            ("note", "Individual note"),
+            ("folder", "Folder"),
+            ("workspace", "Entire workspace"),
+        ):
+            option = QRadioButton(title)
+            self.scopes[code] = option
+            option.clicked.connect(lambda checked, k=code: self.choose_scope(k))
+            scopes.addWidget(option)
         export.addLayout(scopes)
-        export.addWidget(label("Destination: My Drive / CyrNava  ·  Not configured"))
-        controls = QHBoxLayout()
-        for action in ("Export now", "Retry", "Open in Drive"):
-            controls.addWidget(QPushButton(action))
-        export.addLayout(controls)
-        self.exports.setEnabled(False)
-        layout.addWidget(self.exports)
-        layout.addWidget(
-            label("Export unavailable. No uploads. Editing and saving stay local.")
+        self.items = QComboBox()
+        self.items.setMinimumContentsLength(28)
+        self.items.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
         )
+        self.items.currentIndexChanged.connect(self.clear_preview)
+        self.items.hide()
+        export.addWidget(self.items)
+        self.destination = label("")
+        export.addWidget(self.destination)
+        self.preview_text = label("Choose a scope to preview saved revisions.")
+        export.addWidget(self.preview_text)
+        controls = QHBoxLayout()
+        self.preview_button = button("Preview", self.preview)
+        self.run_button = button("Export now…", self.confirm)
+        self.retry_button = button("Retry", self.retry)
+        self.open_button = button("Open in Drive", self.open_destination)
+        self.recover_button = button("Recover mappings…", self.recover)
+        for control in (
+            self.preview_button,
+            self.run_button,
+            self.retry_button,
+            self.open_button,
+            self.recover_button,
+        ):
+            controls.addWidget(control)
+        export.addLayout(controls)
+        layout.addWidget(self.exports)
+        self.export_status = label("No export in progress.")
+        self.export_status.setMinimumHeight(38)
+        self.last_export = label("")
+        layout.addWidget(self.export_status)
+        layout.addWidget(self.last_export)
+        layout.addWidget(label("Deleting a local note leaves its Drive copy intact."))
         layout.addWidget(
             button("Close", self.close), alignment=Qt.AlignmentFlag.AlignRight
         )
@@ -140,6 +184,178 @@ class DriveDialog(QDialog):
         self.expiration.timeout.connect(self.expired)
         self.expiration.start(1000)
         self.render()
+
+    def clear_preview(self):
+        self.plan = None
+        self.run_button.setEnabled(False)
+        self.preview_button.setEnabled(
+            self.scope == "workspace" or self.items.currentIndex() >= 0
+        )
+        self.preview_text.setText(
+            "Preview this selection before exporting."
+            if self.scope
+            else "Choose a scope to preview saved revisions."
+        )
+
+    def export_controls(self, connected):
+        c = self.connection
+        if self.export_grant != c.grant:
+            self.export_grant = c.grant
+            self.items.clear()
+            self.items.hide()
+            for option in self.scopes.values():
+                option.setAutoExclusive(False)
+                option.setChecked(False)
+                option.setAutoExclusive(True)
+            self.scope = ""
+            self.clear_preview()
+            self.retry_button.setEnabled(False)
+            self.export_status.setText("No export in progress.")
+        self.exports.setEnabled(bool(self.backend and connected and not self.job))
+        self.folder_id = ""
+        self.last_export.setText("Last successful export · None recorded")
+        self.destination.setText("Destination · Private My Drive / CyrNava Exports")
+        self.recover_button.hide()
+        if self.backend and c.grant and not self.job:
+            try:
+                state = Manifest(self.profile, c.grant)
+                state.read()
+                if state.last:
+                    self.last_export.setText(
+                        "Last successful export · "
+                        + state.last.replace("T", " ").replace("+00:00", " UTC")
+                    )
+                if state.objects.get(ROOT, {}).get("version"):
+                    self.folder_id = state.destination
+            except DriveError:
+                self.export_status.setText(DAMAGED)
+                self.recover_button.show()
+                self.run_button.setEnabled(False)
+        self.open_button.setEnabled(bool(self.folder_id))
+
+    def open_destination(self):
+        if self.folder_id and self.export_grant == self.connection.grant:
+            if not QDesktopServices.openUrl(
+                QUrl("https://drive.google.com/drive/folders/" + self.folder_id)
+            ):
+                self.export_status.setText("Could not open Drive. Check your browser.")
+
+    def export_job(self, kind, operation, message):
+        if self.job or not self.backend:
+            return
+        try:
+            exporter = Export(self.profile, self.backend, self.connection)
+        except DriveError as error:
+            self.export_status.setText(str(error))
+            return
+
+        def work(job):
+            job.result = operation(exporter, job)
+            return job.result if isinstance(job.result, str) else ""
+
+        self.export_status.setText(message)
+        self.start(work, "Drive account verified.", export_kind=kind)
+
+    @Slot(str)
+    def progress(self, message):
+        if self.job and self.sender() == self.job:
+            self.export_status.setText(message)
+
+    def choose_scope(self, scope):
+        self.scope = scope
+        self.items.clear()
+        self.items.setVisible(scope != "workspace")
+        self.clear_preview()
+        self.retry_button.setEnabled(False)
+        if scope != "workspace":
+            self.export_job(
+                "choices",
+                lambda e, j: e.choices(scope, j.cancel),
+                "Reading saved items…",
+            )
+
+    def preview(self):
+        scope, identifier = self.scope, self.items.currentData()
+        self.clear_preview()
+        self.export_job(
+            "preview",
+            lambda e, j: e.preview(scope, identifier, j.cancel),
+            "Checking saved revisions and references…",
+        )
+
+    def retry(self):
+        if self.scope != "workspace" and self.items.currentIndex() < 0:
+            self.choose_scope(self.scope)
+        else:
+            self.preview()
+
+    def ask(self, title, text):
+        box = QMessageBox(self)
+        box.setWindowTitle(title)
+        box.setTextFormat(Qt.TextFormat.PlainText)
+        box.setText(text)
+        box.setStandardButtons(
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
+        )
+        box.setDefaultButton(QMessageBox.StandardButton.No)
+        return box.exec() == QMessageBox.StandardButton.Yes
+
+    def confirm(self):
+        plan = self.plan
+        if plan and self.ask(
+            "Confirm Google Drive export",
+            plan.describe()
+            + "\n\nAccount: "
+            + self.connection.identity
+            + "\nDestination: My Drive / CyrNava Exports\n\n"
+            "Create missing files in this private destination? Existing files will "
+            "be preserved. Changed copies will be reported for review.",
+        ):
+            self.export_job(
+                "run",
+                lambda e, j: e.run(plan, j.cancel, j.progress.emit),
+                "Checking destination…",
+            )
+
+    def recover(self):
+        if self.ask(
+            "Recover mappings",
+            "Verify the original object IDs and contents in Drive and rebuild "
+            "local mappings? This does not upload or change files.",
+        ):
+            self.export_job(
+                "recover", lambda e, j: e.recover(j.cancel), "Checking original IDs…"
+            )
+
+    def export_finished(self, job):
+        self.clear_preview()
+        self.retry_button.setEnabled(bool(job.failed and self.scope))
+        if not job.failed and job.export_kind == "choices":
+            for title, key in job.result:
+                self.items.addItem(title, key)
+            self.items.setCurrentIndex(-1)
+            self.items.setPlaceholderText(
+                "Choose a saved item…" if job.result else "No items"
+            )
+            self.export_status.setText("Choose an item, then preview.")
+        elif not job.failed and job.export_kind == "preview":
+            self.plan = job.result
+            self.preview_text.setText(self.plan.describe())
+            self.run_button.setEnabled(bool(self.plan.notes or self.plan.folders))
+            self.export_status.setText("Preview ready. No uploads yet.")
+        elif not job.failed:
+            self.export_status.setText(job.message)
+        self.render(
+            "Drive account verified."
+            if self.connection.access
+            else "Check your connection to continue."
+        )
+        if job.failed:
+            # Keep the specific recovery failure over the generic state warning.
+            self.export_status.setText(job.message)
+        if job.message == DAMAGED:
+            self.recover_button.show()
+        self.adjustSize()
 
     def toggle_config(self, checked):
         self.panel.setVisible(checked)
@@ -151,7 +367,7 @@ class DriveDialog(QDialog):
         busy = self.job is not None
         saved = bool(c.grant)
         connected = bool(c.access) and c.expiry > time.monotonic()
-        if busy:
+        if busy and not self.job.export_kind:
             title = "Working…"
         elif connected:
             title = "Connected"
@@ -185,6 +401,7 @@ class DriveDialog(QDialog):
         else:
             info = "No default client installed"
         self.registration.setText(info)
+        self.export_controls(connected)
         if not busy:
             self.adjustSize()
 
@@ -194,11 +411,13 @@ class DriveDialog(QDialog):
             c.forget()
             self.render("Session expired. Check connection to refresh access.")
 
-    def start(self, operation, message, *, cancellable=True):
+    def start(self, operation, message, *, cancellable=True, export_kind=""):
         if self.job:
             return
         self.launch_failed = False
         self.job = Job(operation, self)
+        self.job.export_kind = export_kind
+        self.job.progress.connect(self.progress)
         self.job.browser.connect(self.open_browser)
         self.job.finished.connect(self.finished_job)
         self.render(message)
@@ -221,6 +440,9 @@ class DriveDialog(QDialog):
             if self.connection.grant:
                 self.disconnect()
                 return
+        if job.export_kind:
+            self.export_finished(job)
+            return
         if self.launch_failed:
             self.render(
                 "Could not open the browser. Check system defaults and retry.",
@@ -304,10 +526,12 @@ class DriveDialog(QDialog):
         self.connection.forget()
 
 
-def show_drive(parent, profile):
+def show_drive(parent, profile, backend=None):
     if parent.drive is None:
         try:
-            parent.drive = DriveDialog(parent, Connection(profile.root))
+            parent.drive = DriveDialog(
+                parent, Connection(profile.root), profile, backend
+            )
         except (OSError, ValueError, KeyError, TypeError):
             QMessageBox.warning(
                 parent, "Google Drive", "Check Drive settings and profile permissions."

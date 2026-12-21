@@ -1,0 +1,696 @@
+"""Manual one-way export of immutable saved revisions to a private My Drive tree."""
+
+import hashlib
+import json
+import os
+import re
+import stat
+import sys
+import tempfile
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+from types import SimpleNamespace
+from uuid import UUID
+
+from .backend import SOURCE
+from .build_identity import APP_ID
+from .drive_auth import DriveError, digest, unique_keys
+from .drive_client import (
+    FOLDER,
+    Conflict,
+    Drive,
+    SavedWorkspace,
+    Temporary,
+    backoff,
+    check,
+    remote_id,
+)
+from .storage import private_directory
+
+# Use the same saved-document contract and renderer as the backend.
+sys.path.insert(0, str(SOURCE / "backend"))
+from app.documents import validate_document
+from app.drive_markdown import Screenshot, portable_stem, render_note, screenshot_path
+
+ROOT = "root:workspace"
+ROOT_NAME = "CyrNava Exports"
+CHANGED = "Local item changed. Preview again to include the latest save."
+DRIFT = "Drive item changed or missing. Original preserved. Check Drive."
+BLOCKED = "Local change needs an update. Existing Drive copy preserved."
+PRIVATE = "Destination is shared, moved or inaccessible. Check My Drive."
+DAMAGED = "Export state missing or invalid. Use Recover mappings before retrying."
+UNPAIRED = "Cannot verify all original IDs. Restore export state before retrying."
+RENDERER = "markdown-1"
+
+
+def uid(value):
+    if str(UUID(value)) != value:
+        raise ValueError
+    return value
+
+
+def hierarchy(folders, parent):
+    result = []
+    seen = set()
+    while parent:
+        if parent not in folders or parent in seen:
+            raise Conflict(CHANGED)
+        seen.add(parent)
+        folder = folders[parent]
+        result.append((parent, folder["name"]))
+        parent = folder["parent_id"]
+    return tuple(reversed(result))
+
+
+def references(blocks):
+    for block in blocks:
+        if block["type"] == "image" and (url := block.get("props", {}).get("url")):
+            yield uid(url.rsplit("/", 1)[1])
+        yield from references(block.get("children", []))
+
+
+@dataclass(frozen=True)
+class Preview:
+    partition: str
+    scope: str
+    identifier: str
+    folders: dict
+    notes: dict
+    images: dict
+    title: str
+
+    def describe(self):
+        counts = [
+            (len(self.notes), "saved note"),
+            (len(self.folders), "folder"),
+            (sum(map(len, self.images.values())), "screenshot"),
+        ]
+        return (
+            self.title
+            + "\n"
+            + " · ".join(
+                f"{count} {label}" + ("s" if count != 1 else "")
+                for count, label in counts
+            )
+        )
+
+
+def read_state(path):
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as stream:
+        info = os.fstat(fd)
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or info.st_uid != os.getuid()
+            or info.st_mode & 0o077
+            or info.st_size > 64 * 1024 * 1024
+        ):
+            raise ValueError
+        return json.load(stream, object_pairs_hook=unique_keys)
+
+
+def atomic(path, value):
+    private_directory(path.parent)
+    with tempfile.NamedTemporaryFile(dir=path.parent, mode="w", delete=False) as f:
+        json.dump(value, f, sort_keys=True)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(f.name, path)
+    fd = os.open(path.parent, os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def inventory_hash(objects):
+    return digest(sorted((k, r["id"], r["fingerprint"]) for k, r in objects.items()))
+
+
+class Manifest:
+    """One destination per workspace and grant. Pin IDs to detect state loss."""
+
+    def __init__(self, profile, grant):
+        self.partition = digest(
+            APP_ID,
+            str(profile.root.resolve()),
+            profile.selection,
+            grant,
+            "private-my-drive",
+        )
+        state = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
+        if not state.is_absolute():
+            raise DriveError(DAMAGED)
+        self.path = state / APP_ID / "drive" / (self.partition + ".json")
+        self.pin = profile.root / "drive-pairs" / (self.partition + ".json")
+        self.objects = {}
+        self.last = ""
+        self.pending = []
+
+    @property
+    def destination(self):
+        return self.objects.get(ROOT, {}).get("id", "")
+
+    def read(self):
+        try:
+            if self.path.is_symlink() or self.pin.is_symlink():
+                raise ValueError
+            if not self.path.exists() and not self.pin.exists():
+                return
+            data = read_state(self.path)
+            checksum = data.pop("checksum")
+            if (
+                data["format"] != 1
+                or data["partition"] != self.partition
+                or checksum != digest(data)
+                or not isinstance(data["objects"], dict)
+                or not isinstance(data["last"], str)
+                or not isinstance(data["pending"], list)
+                or not all(isinstance(item, str) for item in data["pending"])
+            ):
+                raise ValueError
+            objects = data["objects"]
+            ids = {remote_id(v["id"]) for v in objects.values()}
+            if len(objects) != len(ids) or data["destination"] != objects[ROOT]["id"]:
+                raise ValueError
+            # A crash between reserving one ID and pinning it precedes any POST.
+            pin = self.load_pin() if self.pin.exists() else ""
+            if pin != inventory_hash(objects):
+                pending = data["reservation"]
+                previous = {k: r for k, r in objects.items() if k != pending}
+                if (
+                    not pending
+                    or objects[pending]["version"]
+                    or (inventory_hash(previous) if previous else "") != pin
+                ):
+                    raise ValueError
+                atomic(self.pin, inventory_hash(objects))
+            self.objects = objects
+            self.last = data["last"]
+            self.pending = data["pending"]
+        except (
+            KeyError,
+            TypeError,
+            ValueError,
+            OSError,
+            AttributeError,
+            DriveError,
+            RecursionError,
+        ):
+            raise DriveError(DAMAGED) from None
+
+    def load_pin(self):
+        return read_state(self.pin)
+
+    def save(self, reservation=""):
+        data = dict(
+            format=1,
+            partition=self.partition,
+            destination=self.destination,
+            last=self.last,
+            objects=self.objects,
+            pending=self.pending,
+            reservation=reservation,
+            renderer=RENDERER,
+        )
+        # Canonical order is also used when reading back the file.
+        data = json.loads(json.dumps(data, sort_keys=True))
+        atomic(self.path, dict(data, checksum=digest(data)))
+        if reservation:
+            atomic(self.pin, inventory_hash(self.objects))
+
+
+def fingerprint(identifier, name, parent, mime, checksum, revision):
+    return digest(RENDERER, identifier, name, parent, mime, checksum, revision)
+
+
+def private(item):
+    if (
+        not item
+        or item.get("trashed") is not False
+        or item.get("shared") is not False
+        or item.get("ownedByMe") is not True
+        or not item.get("version")
+        or len(item.get("parents", [])) != 1
+    ):
+        raise Conflict(PRIVATE)
+
+
+def verify(item, partition, key, record):
+    if not item:
+        raise Conflict(DRIFT)
+    private(item)
+    tags = item.get("appProperties", {})
+    actual = fingerprint(
+        item["id"],
+        item.get("name"),
+        item["parents"][0],
+        item.get("mimeType"),
+        item.get("sha256Checksum", ""),
+        record["revision"],
+    )
+    if (
+        record["id"] != item["id"]
+        or actual != record["fingerprint"]
+        or (record["version"] and item["version"] != record["version"])
+        or tags.get("cyrKey") != key
+        or tags.get("cyrSet") != partition
+        or tags.get("cyrHash") != actual
+        or tags.get("cyrRevision") != str(record["revision"])
+    ):
+        raise Conflict(DRIFT)
+
+
+class Export:
+    def __init__(self, profile, backend, connection):
+        self.profile = profile
+        self.local = SavedWorkspace(backend)
+        self.connection = connection
+        self.grant = connection.grant
+        self.generation = profile.selection
+        self.state = Manifest(profile, self.grant)
+
+    def tree(self, cancel):
+        data = self.local.read("tree", cancel)
+        return (
+            {uid(row["id"]): row for row in data["folders"]},
+            {uid(row["id"]): row for row in data["notes"]},
+        )
+
+    def choices(self, scope, cancel):
+        folders, notes = self.tree(cancel)
+        choices = []
+        for identifier, item in (notes if scope == "note" else folders).items():
+            parent = item["folder_id"] if scope == "note" else item["parent_id"]
+            parts = [name for _, name in hierarchy(folders, parent)]
+            parts.append(item["title"] if scope == "note" else item["name"])
+            choices.append((" / ".join(parts) + "  · " + identifier[:8], identifier))
+        return sorted(choices)
+
+    def note(self, summary, cancel):
+        data = self.local.read("notes/" + uid(summary["id"]), cancel)
+        if any(data.get(k) != v for k, v in summary.items()):
+            raise Conflict(CHANGED)
+        try:
+            validate_document(data["document_json"])
+            if data["format_version"] != 1:
+                raise ValueError
+        except (KeyError, ValueError, TypeError):
+            raise Conflict(
+                "Unsupported saved note. Review the note and retry."
+            ) from None
+        return SimpleNamespace(**data)
+
+    def selection(self, scope, identifier, folders, notes):
+        paths = {k: hierarchy(folders, k) for k in folders}
+        if scope == "workspace":
+            title = "Entire workspace"
+        elif scope == "folder" and identifier in folders:
+            title = "Folder · " + " / ".join(n for _, n in paths[identifier])
+            notes = {
+                k: v
+                for k, v in notes.items()
+                if any(i == identifier for i, _ in paths.get(v["folder_id"], ()))
+            }
+            paths = {
+                k: v
+                for k, v in paths.items()
+                if any(i == identifier for i, _ in v)
+                or (k, folders[k]["name"]) in paths[identifier]
+            }
+        elif scope == "note" and identifier in notes:
+            selected = notes[identifier]
+            title = (
+                "Note · "
+                + selected["title"]
+                + " · revision "
+                + str(selected["revision"])
+            )
+            notes = {identifier: selected}
+            paths = {k: paths[k] for k, _ in paths.get(selected["folder_id"], ())}
+        else:
+            raise Conflict(CHANGED)
+        return paths, notes, title
+
+    def preview(self, scope, identifier, cancel):
+        paths, notes, title = self.selection(scope, identifier, *self.tree(cancel))
+        images = {}
+        for key, summary in notes.items():
+            note = self.note(summary, cancel)
+            images[key] = sorted(set(references(note.document_json)))
+        return Preview(
+            self.state.partition, scope, identifier, paths, notes, images, title
+        )
+
+    def guard_note(self, plan, key):
+        summary = plan.notes[key]
+        note = self.note(summary, self.drive.cancel)
+        paths, _ = self.tree(self.drive.cancel)
+        parent = summary["folder_id"]
+        if (
+            hierarchy(paths, parent) != plan.folders.get(parent, ())
+            or sorted(set(references(note.document_json))) != plan.images[key]
+        ):
+            raise Conflict(CHANGED)
+        return note
+
+    def guard_folder(self, path):
+        folders, _ = self.tree(self.drive.cancel)
+        if hierarchy(folders, path[-1][0]) != path:
+            raise Conflict(CHANGED)
+
+    def begin(self, cancel):
+        self.drive = Drive(self.connection, self.grant, cancel)
+        self.drive.guard()
+        home = self.drive.get("root")
+        if (
+            not home
+            or home.get("ownedByMe") is not True
+            or home.get("trashed") is not False
+        ):
+            raise DriveError(PRIVATE)
+        self.home = remote_id(home["id"])
+
+    def recover(self, cancel):
+        """Explicit relink only. No writes to Drive and no adoption by name."""
+        self.begin(cancel)
+        state = self.state
+        try:
+            pin = state.load_pin()
+            for identifier in self.drive.inventory(state.partition):
+                item = self.drive.get(identifier)
+                private(item)
+                tags = item["appProperties"]
+                key = tags["cyrKey"]
+                if key in state.objects:
+                    raise ValueError
+                record = dict(
+                    id=identifier,
+                    version=item["version"],
+                    fingerprint=tags["cyrHash"],
+                    parent=item["parents"][0],
+                    revision=int(tags["cyrRevision"]),
+                    sha256=item.get("sha256Checksum", ""),
+                )
+                verify(item, state.partition, key, record)
+                state.objects[key] = record
+            if (
+                not state.destination
+                or inventory_hash(state.objects) != pin
+                or state.objects[ROOT]["parent"] != self.home
+            ):
+                raise ValueError
+            parents = {r["id"]: r["parent"] for r in state.objects.values()}
+            for identifier in parents:
+                visited = set()
+                while identifier != state.destination:
+                    if identifier in visited:
+                        raise ValueError
+                    visited.add(identifier)
+                    identifier = parents[identifier]
+        except (ValueError, TypeError, KeyError, OSError):
+            raise DriveError(UNPAIRED) from None
+        self.drive.guard()
+        state.save()
+        return "Verified mappings recovered. Preview again before exporting."
+
+    def ancestry(self, parent):
+        while parent != self.home:
+            key = self.ids[parent]
+            record = self.state.objects[key]
+            verify(self.drive.get(parent), self.state.partition, key, record)
+            parent = record["parent"]
+
+    def ensure(self, key, name, parent, mime, body=None, revision=0, guard=None):
+        """Reserve once and verify committed bytes before advancing."""
+        self.drive.guard()
+        state = self.state
+        checksum = hashlib.sha256(body).hexdigest() if body is not None else ""
+        record = state.objects.get(key)
+        identifier = record["id"] if record else self.drive.reserve()
+        expected = fingerprint(identifier, name, parent, mime, checksum, revision)
+        if record:
+            item = self.drive.get(identifier)
+            if item or record["version"]:
+                verify(item, state.partition, key, record)
+                if not record["version"]:
+                    record["version"] = item["version"]
+                    state.save()
+                if record["fingerprint"] != expected:
+                    raise Conflict(BLOCKED)
+                return item, False
+            if record["fingerprint"] != expected:
+                raise Conflict(BLOCKED)
+        else:
+            if identifier in self.ids:
+                raise Conflict(DRIFT)
+            record = dict(
+                id=identifier,
+                version="",
+                fingerprint=expected,
+                parent=parent,
+                revision=revision,
+                sha256=checksum,
+            )
+            state.objects[key] = record
+            self.ids[identifier] = key
+            state.save(reservation=key)
+        meta = dict(
+            id=identifier,
+            name=name,
+            parents=[parent],
+            mimeType=mime,
+            appProperties=dict(
+                cyrSet=state.partition,
+                cyrKey=key,
+                cyrHash=expected,
+                cyrRevision=str(revision),
+            ),
+        )
+
+        def before_write():
+            if self.profile.selection != self.generation:
+                raise DriveError("Workspace changed. Preview again.")
+            self.ancestry(parent)
+            if guard:
+                guard()
+            self.drive.guard()
+
+        for attempt in range(3):
+            try:
+                self.drive.create(meta, body, before_write)
+            except Temporary:
+                pass
+            item = self.drive.get(identifier)
+            if item:
+                verify(item, state.partition, key, record)
+                record["version"] = item["version"]
+                state.save()
+                return item, True
+            if attempt < 2:
+                backoff(self.drive.cancel, attempt)
+        raise DriveError("Upload unconfirmed. Retry to reconcile the reserved ID.")
+
+    def image(self, asset, note_id):
+        mime, body = self.local.read(
+            f"assets/{uid(asset)}?note_id={uid(note_id)}", self.drive.cancel
+        )
+        if (
+            mime not in ("image/png", "image/jpeg", "image/webp")
+            or not body
+            or len(body) > 10 * 1024 * 1024
+        ):
+            raise Conflict("Invalid screenshot. Check saved images before retrying.")
+        return mime, body
+
+    def export_note(self, plan, key):
+        def current():
+            return self.guard_note(plan, key)
+
+        note = current()
+        path = plan.folders.get(note.folder_id, ())
+        folder = "folder:" + note.folder_id if note.folder_id else ROOT
+        parent = self.state.objects[folder]["id"]
+        mapped = self.state.objects.get("note:" + key)
+        if mapped and (
+            mapped["revision"] != note.revision or mapped["parent"] != parent
+        ):
+            raise Conflict(BLOCKED)
+        names = [name for _, name in path]
+        images = {}
+        # Check every referenced asset before creating any note-specific objects.
+        hashes = {}
+        for asset in plan.images[key]:
+            mime, body = self.image(asset, key)
+            hashes[asset] = hashlib.sha256(body).digest()
+            images[asset] = Screenshot(key, mime)
+        render_note(note, names, images)
+        if images:
+            shared, _ = self.ensure(
+                "assets:" + (note.folder_id or "root"),
+                "_assets",
+                parent,
+                FOLDER,
+                guard=current,
+            )
+            bucket, _ = self.ensure(
+                "images:" + key, UUID(key).hex, shared["id"], FOLDER, guard=current
+            )
+            for asset, info in images.items():
+                mime, body = self.image(asset, key)
+                if (
+                    hashes[asset] != hashlib.sha256(body).digest()
+                    or info.mime_type != mime
+                ):
+                    raise Conflict(CHANGED)
+                name = screenshot_path(key, asset, mime).split("/")[-1]
+                item, _ = self.ensure(
+                    "asset:" + asset, name, bucket["id"], mime, body, guard=current
+                )
+                link = item.get("webViewLink", "")
+                if not re.fullmatch(
+                    r"https://drive\.google\.com/file/d/"
+                    + item["id"]
+                    + r"/view(?:\?usp=(?:drivesdk|drive_link))?",
+                    link,
+                ):
+                    raise Conflict(
+                        "Private image link unavailable. Check Drive and retry."
+                    )
+                images[asset] = Screenshot(key, mime, link)
+        markdown = render_note(note, names, images).encode()
+
+        def before_markdown():
+            for asset in images:
+                ref = "asset:" + asset
+                record = self.state.objects[ref]
+                self.ancestry(record["parent"])
+                verify(self.drive.get(record["id"]), self.state.partition, ref, record)
+            current()
+
+        _, created = self.ensure(
+            "note:" + key,
+            portable_stem(note.title, key) + ".md",
+            parent,
+            "text/markdown",
+            markdown,
+            note.revision,
+            before_markdown,
+        )
+        current()
+        return created
+
+    def run(self, plan, cancel, progress):
+        state = self.state
+        if (
+            plan.partition != state.partition
+            or self.profile.selection != self.generation
+        ):
+            raise DriveError("Account or workspace changed. Preview again.")
+        state.read()
+        self.begin(cancel)
+        if not state.destination and self.drive.inventory(state.partition):
+            raise DriveError(DAMAGED)
+        self.ids = {r["id"]: key for key, r in state.objects.items()}
+        progress("Checking private destination…")
+        self.ensure(ROOT, ROOT_NAME, self.home, FOLDER)
+        folders, notes = self.tree(cancel)
+        buckets = {
+            v["id"]: k.split(":", 1)[1]
+            for k, v in state.objects.items()
+            if k.startswith("images:")
+        }
+        for key, record in state.objects.items():
+            kind, identifier = key.split(":", 1)
+            if kind == "asset":
+                owner = buckets.get(record["parent"])
+                if owner not in notes or owner in plan.images:
+                    record["stale"] = identifier not in plan.images.get(owner, [])
+            if kind in ("note", "images"):
+                record["stale"] = identifier not in notes
+            elif kind in ("folder", "assets"):
+                record["stale"] = identifier != "root" and identifier not in folders
+        total = len(plan.folders) + len(plan.notes)
+        pending = set(state.pending)
+        blocked = set()
+        issues = []
+        created, skipped = set(), set()
+        for index, (key, path) in enumerate(
+            sorted(plan.folders.items(), key=lambda pair: len(pair[1])), 1
+        ):
+            progress(f"{index} / {total} · Checking folders")
+            try:
+                self.guard_folder(path)
+                if any(i in blocked for i, _ in path):
+                    raise Conflict(BLOCKED)
+                parent_key = ROOT if len(path) == 1 else "folder:" + path[-2][0]
+                parent = state.objects[parent_key]["id"]
+                self.ensure(
+                    "folder:" + key,
+                    portable_stem(path[-1][1], key),
+                    parent,
+                    FOLDER,
+                    guard=lambda p=path: self.guard_folder(p),
+                )
+                pending.discard("folder:" + key)
+            except Conflict as error:
+                blocked.add(key)
+                pending.add("folder:" + key)
+                issues.append((key, str(error)))
+        for index, (key, note) in enumerate(plan.notes.items(), len(plan.folders) + 1):
+            progress(
+                f"{index} / {total} · {len(created)} new · {len(skipped)} unchanged"
+            )
+            check(cancel)
+            pending.add("note:" + key)
+            # Before each create, ensure() persists this pending key with its ID.
+            # An unchanged item requires no per-note manifest write.
+            state.pending = sorted(pending)
+            try:
+                if note["folder_id"] in blocked:
+                    raise Conflict(BLOCKED)
+                if self.export_note(plan, key):
+                    created.add(key)
+                else:
+                    skipped.add(key)
+                pending.discard("note:" + key)
+            except Conflict as error:
+                issues.append((key, str(error)))
+        # Check the destination again, then compare all selected revisions.
+        self.ancestry(state.destination)
+        folders, notes = self.tree(cancel)
+        try:
+            selected, current, _ = self.selection(
+                plan.scope, plan.identifier, folders, notes
+            )
+        except Conflict:
+            selected, current = {}, {}
+        for key in current.keys() - plan.notes.keys():
+            pending.add("note:" + key)
+            issues.append((key, CHANGED))
+        for key in selected.keys() - plan.folders.keys():
+            pending.add("folder:" + key)
+            issues.append((key, CHANGED))
+        for key, summary in plan.notes.items():
+            if notes.get(key) != summary and "note:" + key not in pending:
+                created.discard(key)
+                skipped.discard(key)
+                pending.add("note:" + key)
+                issues.append((key, CHANGED))
+        for key, path in plan.folders.items():
+            if key not in blocked and (
+                key not in folders or hierarchy(folders, key) != path
+            ):
+                pending.add("folder:" + key)
+                issues.append((key, CHANGED))
+        self.drive.guard()
+        state.pending = sorted(pending)
+        if not issues:
+            state.last = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        state.save()
+        result = f"{len(created)} new · {len(skipped)} unchanged"
+        if issues:
+            key, reason = issues[0]
+            raise Conflict(f"{result} · {len(issues)} pending. {key[:8]}: {reason}")
+        return "Export complete · " + result

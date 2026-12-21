@@ -1,0 +1,630 @@
+"""Synthetic native tests. Use QT_QPA_PLATFORM=offscreen and the Qt virtualenv."""
+
+import hashlib
+import json
+import os
+import tempfile
+import threading
+import time
+import unittest
+from copy import deepcopy
+from pathlib import Path
+from unittest.mock import patch
+from urllib.parse import parse_qs, urlsplit
+from urllib.request import ProxyHandler, Request, build_opener
+from uuid import uuid4
+
+try:
+    from PySide6.QtCore import QTimer
+    from PySide6.QtGui import QDesktopServices
+    from PySide6.QtWidgets import QApplication, QMainWindow
+except ModuleNotFoundError as error:
+    if error.name != "PySide6":
+        raise
+    raise unittest.SkipTest("Use the native Qt virtualenv") from None
+
+from desktop.native import drive_client as client
+from desktop.native import drive_export as engine
+from desktop.native.application import add_drive_menu
+from desktop.native.backend import SOURCE, Backend
+from desktop.native.drive_auth import OFFLINE, RECONNECT, Connection, DriveError, digest
+from desktop.native.storage import Profile
+
+
+class MockDrive:
+    """Record and verify actual REST metadata, multipart and resumable requests."""
+
+    def __init__(self):
+        self.files = {}
+        self.bodies = {}
+        self.calls = []
+        self.ids = 0
+        self.errors = []
+        self.on_commit = None
+        self.fail_create = False
+        self.session = client.UPLOAD + "?uploadType=resumable&upload_id=mock"
+        self.access = "synthetic-access"
+
+    def reply(self, status, value=None, location=b""):
+        return status, json.dumps(value or {}).encode(), location
+
+    def exchange(self, url, cancel, *, bearer, method, body, headers, timeout):
+        assert bearer == self.access
+        assert "X-CyrNava-Session" not in headers and timeout <= 30000
+        assert method in ("GET", "POST", "PUT") and not cancel.is_set()
+        endpoint = urlsplit(url)
+        assert endpoint.netloc == "www.googleapis.com"
+        self.calls.append((method, endpoint.path))
+        if self.errors:
+            return self.reply(self.errors.pop(0))
+        if method == "GET":
+            if endpoint.path.endswith("/generateIds"):
+                self.ids += 1
+                return self.reply(200, dict(ids=[f"remote_{self.ids}"]))
+            if endpoint.path.endswith("/files"):
+                query = parse_qs(endpoint.query)["q"][0]
+                return self.reply(
+                    200,
+                    dict(
+                        files=[
+                            dict(id=k)
+                            for k, v in self.files.items()
+                            if v["appProperties"]["cyrSet"] in query
+                        ]
+                    ),
+                )
+            key = endpoint.path.split("/")[-1]
+            if key == "root":
+                return self.reply(200, dict(id="home", ownedByMe=True, trashed=False))
+            return (
+                self.reply(200, self.files[key])
+                if key in self.files
+                else self.reply(404)
+            )
+        if self.fail_create:
+            return self.reply(503)
+        payload = None
+        if method == "PUT":
+            assert url == self.session
+            meta = self.meta
+            payload = body
+        elif endpoint.path == "/drive/v3/files":
+            meta = json.loads(body)
+        elif "uploadType=resumable" in url:
+            self.meta = json.loads(body)
+            return self.reply(200, {}, self.session.encode())
+        else:
+            assert "uploadType=multipart" in url
+            boundary = b"--" + headers["Content-Type"].split("boundary=")[1].encode()
+            _, metadata, part, _ = body.split(boundary)
+            meta = json.loads(metadata.split(b"\r\n\r\n", 1)[1])
+            payload = part.split(b"\r\n\r\n", 1)[1][:-2]
+        key = meta["id"]
+        if key in self.files:
+            return self.reply(409)
+        assert "permissions" not in meta and len(meta["parents"]) == 1
+        entry = dict(meta, ownedByMe=True, shared=False, trashed=False, version="1")
+        if payload is not None:
+            entry["sha256Checksum"] = hashlib.sha256(payload).hexdigest()
+            entry["webViewLink"] = "https://drive.google.com/file/d/" + key + "/view"
+            self.bodies[key] = payload
+        self.files[key] = entry
+        if self.on_commit:
+            self.on_commit(meta, cancel)
+        return self.reply(200, dict(id=key))
+
+    def item(self, key):
+        return next(
+            item
+            for item in self.files.values()
+            if item["appProperties"]["cyrKey"] == key
+        )
+
+
+def synthetic_note(parent, title):
+    return dict(
+        id=str(uuid4()),
+        title=title,
+        folder_id=parent,
+        revision=1,
+        created_at="2026-01-01",
+        updated_at="2026-01-02",
+        format_version=1,
+        document_json=[{"type": "paragraph"}],
+    )
+
+
+class ExportTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QApplication.instance() or QApplication([])
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.enterContext(
+            patch.dict(os.environ, XDG_STATE_HOME=str(self.root / "state"))
+        )
+        self.profile = Profile(self.root / "profile")
+        self.addCleanup(self.profile.close)
+        self.backend = Backend(self.profile)
+        self.remote = MockDrive()
+        self.enterContext(patch.object(client, "exchange", self.remote.exchange))
+        self.enterContext(patch.object(client, "backoff"))
+        self.enterContext(patch.object(engine, "backoff"))
+        self.c = Connection(self.profile.root)
+        self.c.identity = "alex@example.invalid"
+        self.c.grant = digest("desktop", "account-A")
+        self.c.expiry = time.monotonic() + 3600
+        self.c.access = self.remote.access
+        self.cancel = threading.Event()
+        self.top, self.sub, self.asset = [str(uuid4()) for _ in range(3)]
+        self.folders = [
+            dict(id=self.top, name="Research", parent_id=None),
+            dict(id=self.sub, name="日本語", parent_id=self.top),
+        ]
+        self.note = synthetic_note(self.sub, "Lab setup")
+        self.note["document_json"] = [
+            dict(
+                type="image",
+                props=dict(
+                    url="/api/assets/" + self.asset, name="Example", caption="An image"
+                ),
+            )
+        ]
+        self.other = synthetic_note(None, "Lab setup")
+        self.notes = [self.note, self.other]
+        self.pixels = b"\x89PNG\r\n\x1a\nsynthetic"
+        self.missing = False
+        self.local_patch = patch.object(
+            client.SavedWorkspace, "read", side_effect=self.read
+        )
+        self.local_patch.start()
+        self.addCleanup(self.local_patch.stop)
+
+    def read(self, path, cancel):
+        client.check(cancel)
+        if path == "tree":
+            return deepcopy(
+                dict(
+                    folders=self.folders,
+                    notes=[
+                        {
+                            k: v
+                            for k, v in n.items()
+                            if k not in ("document_json", "format_version")
+                        }
+                        for n in self.notes
+                    ],
+                )
+            )
+        if path.startswith("notes/"):
+            return deepcopy(next(n for n in self.notes if n["id"] == path[6:]))
+        self.assertEqual(path, f"assets/{self.asset}?note_id=" + self.note["id"])
+        if self.missing:
+            raise client.Conflict("Missing screenshot")
+        return "image/png", self.pixels
+
+    def exporter(self):
+        return engine.Export(self.profile, self.backend, self.c)
+
+    def export(self, scope="workspace", identifier=None, plan=None):
+        export = self.exporter()
+        preview = plan or export.preview(scope, identifier, self.cancel)
+        return export.run(preview, self.cancel, lambda message: None)
+
+    def state(self):
+        state = self.exporter().state
+        state.read()
+        return state
+
+    def test_workspace_hierarchy_markdown_repeat_and_state(self):
+        self.assertIn("2 new", self.export())
+        r = self.remote
+        self.assertEqual(len(r.files), 8)
+        folder = r.item("folder:" + self.sub)
+        self.assertEqual(folder["parents"], [r.item("folder:" + self.top)["id"]])
+        note = r.item("note:" + self.note["id"])
+        self.assertEqual(note["parents"], [folder["id"]])
+        image = r.item("asset:" + self.asset)
+        body = r.bodies[note["id"]].decode()
+        self.assertIn("Research / 日本語", body)
+        self.assertIn(image["webViewLink"], body)
+        self.assertIn(
+            f"_assets/{self.note['id'].replace('-', '')}/{image['name']}", body
+        )
+        self.assertEqual(r.bodies[image["id"]], self.pixels)
+        self.assertNotIn("/api/", body)
+        before = deepcopy(r.files)
+        r.calls.clear()
+        self.assertIn("2 unchanged", self.export())
+        self.assertTrue(all(m == "GET" for m, _ in r.calls))
+        self.assertEqual(before, r.files)
+        state = self.state()
+        self.assertTrue(state.last)
+        self.assertEqual(state.path.stat().st_mode & 0o777, 0o600)
+        self.assertNotIn(self.c.access, state.path.read_text())
+        self.assertNotIn("Lab setup", state.path.read_text())
+        self.assertNotIn(self.backend.token, str(r.files))
+
+    def test_folder_then_note_and_deletion(self):
+        self.export("folder", self.top)
+        self.assertEqual(len(self.remote.files), 7)
+        self.export("note", self.other["id"])
+        self.notes.remove(self.other)
+        self.export()
+        self.assertEqual(len(self.remote.files), 8)
+        self.assertTrue(self.state().objects["note:" + self.other["id"]]["stale"])
+
+    def test_changed_renamed_moved_and_remote_edits(self):
+        self.export()
+        before = deepcopy(self.remote.files)
+        self.other.update(revision=2, title="Changed", folder_id=self.top)
+        self.folders[1]["name"] = "Moved"
+        self.folders[1]["parent_id"] = None
+        with self.assertRaisesRegex(client.Conflict, "preserved"):
+            self.export()
+        self.assertEqual(before, self.remote.files)
+        self.other.update(revision=1, title="Lab setup", folder_id=None)
+        item = self.remote.item("note:" + self.other["id"])
+        item["version"] = "2"
+        with self.assertRaisesRegex(client.Conflict, "preserved"):
+            self.export("note", self.other["id"])
+        del self.remote.files[item["id"]]
+        with self.assertRaises(client.Conflict):
+            self.export("note", self.other["id"])
+        self.assertEqual(len(self.remote.files), 7)
+
+    def test_shared_destination_and_foreign_marker(self):
+        self.export("note", self.other["id"])
+        root = self.remote.item(engine.ROOT)
+        root["shared"] = True
+        with self.assertRaises(client.Conflict):
+            self.export()
+        root["shared"] = False
+        root["appProperties"]["cyrSet"] = "foreign"
+        with self.assertRaises(client.Conflict):
+            self.export()
+        self.assertEqual(len(self.remote.files), 2)
+
+    def test_missing_image(self):
+        self.missing = True
+        with self.assertRaisesRegex(client.Conflict, "screenshot"):
+            self.export()
+        self.assertNotIn("note:" + self.note["id"], self.state().objects)
+
+    def test_cancellation_and_ambiguous_create(self):
+        def interrupt(meta, cancel):
+            cancel.set()
+
+        self.remote.on_commit = interrupt
+        with self.assertRaisesRegex(DriveError, "cancelled"):
+            self.export()
+        self.assertFalse(self.state().objects[engine.ROOT]["version"])
+        self.cancel.clear()
+        self.remote.on_commit = lambda *_: (_ for _ in ()).throw(DriveError(OFFLINE))
+        self.export()
+        self.assertEqual(len(self.remote.files), 8)
+        self.assertEqual(self.remote.ids, 8)
+
+    def test_retry_exhaustion_then_restart(self):
+        self.remote.fail_create = True
+        with self.assertRaisesRegex(DriveError, "unconfirmed"):
+            self.export()
+        self.assertEqual(sum(m == "POST" for m, _ in self.remote.calls), 3)
+        reserved = self.state().destination
+        self.remote.fail_create = False
+        self.export()
+        self.assertEqual(self.state().destination, reserved)
+        self.assertEqual(self.remote.ids, 8)
+
+    def test_account_partition_and_switch_guard(self):
+        first = self.c.grant
+        preview = self.exporter().preview("workspace", None, self.cancel)
+
+        def switch(*args):
+            self.c.grant = digest("desktop", "account-B")
+
+        self.remote.on_commit = switch
+        with self.assertRaisesRegex(DriveError, "Account"):
+            self.export(plan=preview)
+        with self.assertRaisesRegex(DriveError, "Account"):
+            self.export(plan=preview)
+        self.assertEqual(len(self.remote.files), 1)
+        self.assertFalse(self.state().objects)
+        self.c.grant = first
+        self.assertTrue(self.state().destination)
+        self.profile.selection = "workspaces/" + uuid4().hex
+        self.assertFalse(self.state().objects)
+
+    def test_before_and_during_upload_edits(self):
+        plan = self.exporter().preview("note", self.other["id"], self.cancel)
+        self.other["revision"] = 2
+        with self.assertRaisesRegex(client.Conflict, "changed"):
+            self.export(plan=plan)
+
+        def edit(meta, cancel):
+            self.other["revision"] = 3
+
+        self.remote.on_commit = edit
+        with self.assertRaisesRegex(client.Conflict, "changed"):
+            self.export("note", self.other["id"])
+        self.assertFalse(self.state().last)
+        self.assertIn("note:" + self.other["id"], self.state().pending)
+
+    def test_lost_and_invalid_state_verified_recovery(self):
+        self.export()
+        path = self.state().path
+        path.unlink()
+        with self.assertRaisesRegex(DriveError, "Recover"):
+            self.export()
+        self.exporter().recover(self.cancel)
+        self.assertIn("2 unchanged", self.export())
+        path.write_text("invalid")
+        with self.assertRaisesRegex(DriveError, "Recover"):
+            self.export()
+        self.remote.files.popitem()
+        with self.assertRaisesRegex(DriveError, "Restore"):
+            self.exporter().recover(self.cancel)
+
+    def test_rate_limit_401_and_revoked_access(self):
+        self.remote.errors = [429, 503]
+        self.export()
+        self.remote.errors = [401]
+        with patch.object(self.c, "refresh") as refresh:
+            self.export()
+            refresh.assert_called_once()
+        self.remote.errors = [401]
+        with patch.object(self.c, "refresh", side_effect=DriveError(RECONNECT)):
+            with self.assertRaisesRegex(DriveError, "revoked"):
+                self.export()
+        self.remote.errors = [403]
+        with self.assertRaisesRegex(DriveError, "quota"):
+            self.export()
+
+    def test_new_descendant_after_preview_is_never_sent(self):
+        plan = self.exporter().preview("folder", self.top, self.cancel)
+        added = synthetic_note(self.sub, "Unconfirmed")
+        self.notes.append(added)
+        with self.assertRaisesRegex(client.Conflict, "changed"):
+            self.export(plan=plan)
+        self.assertNotIn("note:" + added["id"], self.state().objects)
+        self.assertIn("note:" + added["id"], self.state().pending)
+
+    def test_shared_parent_before_upload_stops_content(self):
+        def share(meta, cancel):
+            if meta["appProperties"]["cyrKey"] == "folder:" + self.sub:
+                self.remote.item(engine.ROOT)["shared"] = True
+
+        self.remote.on_commit = share
+        with self.assertRaises(client.Conflict):
+            self.export()
+        self.assertFalse(self.remote.bodies)
+
+    def test_local_origin_and_liveness_checks(self):
+        self.local_patch.stop()
+        self.backend.origin = "https://www.googleapis.com"
+        with self.assertRaises(DriveError):
+            self.export()
+        self.backend.origin = "http://127.0.0.1:1234"
+        with self.assertRaises(DriveError):
+            self.export()
+        self.assertFalse(self.remote.calls)
+
+    def test_references_changed_since_preview(self):
+        plan = self.exporter().preview("note", self.note["id"], self.cancel)
+        self.note["document_json"] = [dict(type="paragraph")]
+        with self.assertRaisesRegex(client.Conflict, "changed"):
+            self.export(plan=plan)
+        self.assertFalse(self.remote.bodies)
+
+    def test_native_relink_and_missing_object_error(self):
+        self.export("note", self.other["id"])
+        path = self.state().path
+        path.unlink()
+        d = self.dialog()
+        self.assertTrue(d.recover_button.isVisible())
+        with patch.object(d, "ask", return_value=True):
+            d.recover_button.click()
+            self.wait(d)
+            self.assertIn("recovered", d.export_status.text())
+            path.write_text("not json")
+            self.remote.files.popitem()
+            d.render()
+            d.recover_button.click()
+            self.wait(d)
+            self.assertIn("Restore", d.export_status.text())
+            self.assertFalse(d.run_button.isEnabled())
+
+    def test_large_image_and_untrusted_session(self):
+        self.pixels = b"x" * 5_000_001
+        self.remote.session = "https://example.invalid/upload"
+        with self.assertRaisesRegex(DriveError, "Untrusted"):
+            self.export()
+        self.assertNotIn("PUT", [m for m, _ in self.remote.calls])
+        self.remote.session = client.UPLOAD + "?uploadType=resumable&upload_id=retry"
+        self.export()
+        self.assertIn("PUT", [m for m, _ in self.remote.calls])
+        self.assertEqual(len(self.remote.files), 8)
+
+    def dialog(self):
+        window = QMainWindow()
+        action = add_drive_menu(window, self.profile, self.backend)
+        action.trigger()
+        dialog = window.drive
+        dialog.connection = self.c
+        dialog.render("Drive account verified.")
+        self.addCleanup(window.close)
+        self.addCleanup(dialog.shutdown)
+        self.app.processEvents()
+        return dialog
+
+    def wait(self, dialog):
+        deadline = time.monotonic() + 10
+        while dialog.job:
+            self.app.processEvents()
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(0.005)
+        self.app.processEvents()
+
+    def test_native_preview_confirmation_retry_open(self):
+        d = self.dialog()
+
+        def capture(name):
+            self.app.processEvents()
+            output = os.getenv("CYRNAVA_QT_TEST_IMAGES")
+            if output:
+                self.assertTrue(d.grab().save(str(Path(output) / (name + ".png"))))
+
+        self.assertFalse(self.remote.calls)
+        self.assertFalse(d.run_button.isEnabled())
+        d.scopes["folder"].click()
+        self.wait(d)
+        self.assertEqual(d.items.count(), 2)
+        d.items.setCurrentIndex(d.items.findData(self.top))
+        d.preview_button.click()
+        self.wait(d)
+        self.assertEqual(len(d.plan.notes), 1)
+        capture("folder")
+        d.scopes["workspace"].click()
+        d.preview_button.click()
+        self.wait(d)
+        self.assertTrue(d.run_button.isEnabled(), d.export_status.text())
+        capture("preview")
+        confirmations = []
+
+        def decline():
+            box = self.app.activeModalWidget()
+            confirmations.append(box.text())
+            output = os.getenv("CYRNAVA_QT_TEST_IMAGES")
+            if output:
+                box.grab().save(str(Path(output) / "confirmation.png"))
+            box.reject()
+
+        QTimer.singleShot(50, decline)
+        d.run_button.click()
+        self.assertIn("Entire workspace", confirmations[0])
+        self.assertFalse(self.remote.calls)
+        with patch.object(d, "ask", return_value=True):
+            d.run_button.click()
+            self.wait(d)
+            self.assertIn("complete", d.export_status.text())
+            capture("complete")
+            self.assertTrue(d.open_button.isEnabled())
+            with patch.object(QDesktopServices, "openUrl", return_value=True) as opened:
+                d.open_button.click()
+                self.assertTrue(
+                    opened.call_args.args[0]
+                    .toString()
+                    .endswith(self.state().destination)
+                )
+            self.remote.item("note:" + self.other["id"])["version"] = "5"
+            d.scopes["note"].click()
+            self.wait(d)
+            d.items.setCurrentIndex(d.items.findData(self.other["id"]))
+            d.preview_button.click()
+            self.wait(d)
+            d.run_button.click()
+            self.wait(d)
+            self.assertIn("preserved", d.export_status.text())
+            capture("conflict")
+            d.retry_button.click()
+            self.wait(d)
+            self.assertTrue(d.run_button.isEnabled())
+
+    def test_shutdown_cancels_work(self):
+        d = self.dialog()
+        d.scopes["workspace"].click()
+        d.preview_button.click()
+        self.wait(d)
+        started = threading.Event()
+
+        def pause(meta, cancel):
+            started.set()
+            cancel.wait(3)
+
+        self.remote.on_commit = pause
+        with patch.object(d, "ask", return_value=True):
+            d.run_button.click()
+            self.assertTrue(started.wait(3))
+            d.shutdown()
+        self.assertFalse(d.job.isRunning())
+        self.assertFalse(self.state().objects[engine.ROOT]["version"])
+
+    def test_real_desktop_backend_and_header_isolation(self):
+        interpreter = SOURCE / "backend/.venv/bin/python"
+        if (
+            not interpreter.exists()
+            or not (SOURCE / "frontend/dist/index.html").exists()
+        ):
+            self.skipTest("Needs built frontend and development backend")
+        self.addCleanup(self.backend.stop)
+        with patch("desktop.native.backend.sys", executable=str(interpreter)):
+            self.backend.start()
+        opener = build_opener(ProxyHandler({}))
+
+        def local(path, method="GET", body=None):
+            headers = {
+                "X-CyrNava-Session": self.backend.token,
+                "Origin": self.backend.origin,
+                "Content-Type": "application/json",
+            }
+            if isinstance(body, bytes):
+                headers["Content-Type"] = "image/png"
+            elif body:
+                body = json.dumps(body).encode()
+            req = Request(
+                self.backend.origin + "/api/" + path,
+                method=method,
+                data=body,
+                headers=headers,
+            )
+            with opener.open(req, timeout=3) as response:
+                return json.load(response)
+
+        saved = local(
+            "notes",
+            "POST",
+            dict(title="Synthetic", document_json=[dict(type="paragraph")]),
+        )
+        import base64
+
+        png = base64.b64decode(
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+        )
+        image = local("assets?note_id=" + saved["id"], "POST", png)
+        path = "notes/" + saved["id"]
+        before = local(
+            path,
+            "PATCH",
+            dict(
+                revision=1,
+                document_json=[dict(type="image", props={"url": image["url"]})],
+            ),
+        )
+        self.local_patch.stop()
+        observed = []
+        request = client.http.client.HTTPConnection.request
+
+        def capture(conn, method, url, **kwargs):
+            observed.append(kwargs["headers"])
+            return request(conn, method, url, **kwargs)
+
+        with patch.object(client.http.client.HTTPConnection, "request", capture):
+            self.export()
+        self.assertTrue(observed)
+        self.assertTrue(
+            all(
+                headers == {"X-CyrNava-Session": self.backend.token}
+                for headers in observed
+            )
+        )
+        self.assertEqual(before, local(path))
+        self.assertNotIn(self.backend.token, str(self.remote.files))
+        self.assertNotIn(self.c.access, (self.profile.root / "backend.log").read_text())
+        self.remote.errors = [503, 503, 503]
+        with self.assertRaises(DriveError):
+            self.export()
+        updated = local(path, "PATCH", dict(revision=2, title="Saved offline"))
+        self.assertEqual(updated["revision"], 3)
