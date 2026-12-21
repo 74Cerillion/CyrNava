@@ -40,7 +40,9 @@ DRIFT = "Remote change detected. Drive content preserved. Review in Drive."
 MISSING = "Drive item missing or inaccessible. Check the trash and account access."
 BLOCKED = "Local update pending. Existing Drive copy preserved."
 INTERRUPTED = "Export interrupted. Upload unconfirmed. Retry with the reserved ID."
-PRIVATE = "Destination is shared, moved or inaccessible. Check My Drive."
+PLACEMENT = (
+    "Cannot verify the export folder directly under My Drive. Check its location."
+)
 DAMAGED = "Export state missing or invalid. Use Recover mappings before retrying."
 UNPAIRED = "Cannot verify all original IDs. Restore export state before retrying."
 RENDERER = "markdown-1"
@@ -235,15 +237,17 @@ def fingerprint(identifier, name, parent, mime, checksum, revision):
 
 
 def private(item):
-    if (
-        not item
-        or item.get("trashed") is not False
-        or item.get("shared") is not False
-        or item.get("ownedByMe") is not True
-        or not item.get("version")
-        or len(item.get("parents", [])) != 1
-    ):
-        raise Conflict(PRIVATE)
+    if not item or item.get("ownedByMe") is not True:
+        raise Conflict("Drive ownership unverified. Check the account and owner.")
+    if item.get("shared") is not False:
+        raise Conflict("Drive privacy unverified. Check that sharing is restricted.")
+    if item.get("trashed") is not False or not item.get("version"):
+        raise Conflict("Drive trash status or version unverified. Check Drive.")
+    remote_id(item.get("id"))
+    parents = item.get("parents")
+    if not isinstance(parents, list) or len(parents) != 1:
+        raise Conflict("Drive parent missing or unexpected. Check the folder location.")
+    remote_id(parents[0])
 
 
 def verify(item, partition, key, record):
@@ -372,14 +376,56 @@ class Export:
     def begin(self, cancel):
         self.drive = Drive(self.connection, self.grant, cancel)
         self.drive.guard()
-        home = self.drive.get("root")
-        if (
-            not home
-            or home.get("ownedByMe") is not True
-            or home.get("trashed") is not False
-        ):
-            raise DriveError(PRIVATE)
-        self.home = remote_id(home["id"])
+        try:
+            home = self.drive.get("root")
+        except DriveError as error:
+            raise DriveError(f"My Drive root lookup failed. {error}") from None
+        self.lookup = ""
+        self.resolved = None
+        if home is None:
+            self.lookup = "My Drive root lookup returned 404. "
+        elif "id" not in home or home["id"] == "root":
+            self.lookup = "My Drive root ID missing or unresolved. "
+        else:
+            try:
+                self.resolved = remote_id(home["id"])
+            except DriveError:
+                raise DriveError(
+                    "My Drive root ID unexpected. Check the account."
+                ) from None
+        # Keep a reservation's original fingerprint across restarts, even if
+        # access to the special root changes. Never use an arbitrary parent.
+        self.home = self.state.objects.get(ROOT, {}).get(
+            "parent", self.resolved or "root"
+        )
+        if self.resolved and self.home not in ("root", self.resolved):
+            raise Conflict(PLACEMENT)
+
+    def destination_item(self, item, *, recovering=False):
+        """Verify the real parent before interpreting an alias in a fingerprint."""
+        if item is None:
+            return None
+        private(item)
+        parent = item["parents"][0]
+        if not self.resolved:
+            # The filter is limited to this app partition, not a My Drive listing.
+            if item["id"] not in self.drive.inventory(
+                self.state.partition, at_root=True
+            ):
+                raise Conflict(PLACEMENT)
+            self.resolved = parent
+        if parent != self.resolved:
+            raise Conflict(PLACEMENT)
+        if recovering:
+            alias = fingerprint(item["id"], ROOT_NAME, "root", FOLDER, "", 0)
+            self.home = (
+                "root"
+                if item.get("appProperties", {}).get("cyrHash") == alias
+                else parent
+            )
+        if self.home not in ("root", parent):
+            raise Conflict(PLACEMENT)
+        return dict(item, parents=[self.home])
 
     def recover(self, cancel):
         """Explicit relink only. No writes to Drive and no adoption by name."""
@@ -392,6 +438,8 @@ class Export:
                 private(item)
                 tags = item["appProperties"]
                 key = tags["cyrKey"]
+                if key == ROOT:
+                    item = self.destination_item(item, recovering=True)
                 if key in state.objects:
                     raise ValueError
                 record = dict(
@@ -428,11 +476,16 @@ class Export:
         while parent != self.home:
             key = self.ids[parent]
             record = self.state.objects[key]
-            verify(self.drive.get(parent), self.state.partition, key, record)
+            item = self.drive.get(parent)
+            if key == ROOT:
+                item = self.destination_item(item)
+            verify(item, self.state.partition, key, record)
             parent = record["parent"]
 
     def reconcile(self, key, record, item):
         """Only acknowledge one of the exact payloads proposed for this ID."""
+        if key == ROOT:
+            item = self.destination_item(item)
         if record["version"]:
             verify(item, self.state.partition, key, record)
             return
@@ -507,6 +560,11 @@ class Export:
             ),
         )
 
+        # files.create without parents puts this one folder directly in My Drive.
+        # Every descendant still has an explicit verified app-created parent.
+        if key == ROOT:
+            del meta["parents"]
+
         def before_write():
             if self.profile.selection != self.generation:
                 raise DriveError("Workspace changed. Preview again.")
@@ -515,12 +573,22 @@ class Export:
                 guard()
             self.drive.guard()
 
+        stage = "File upload" if body is not None else "Folder creation"
+        if key == ROOT:
+            stage = "Destination creation"
         for attempt in range(3):
             try:
                 self.drive.create(meta, body, before_write)
             except Temporary:
                 pass
-            item = self.drive.get(identifier)
+            except Conflict:
+                raise
+            except DriveError as error:
+                raise DriveError(f"{stage} failed. {error}") from None
+            try:
+                item = self.drive.get(identifier)
+            except DriveError as error:
+                raise DriveError(f"{stage} unconfirmed. {error}") from None
             if item:
                 self.reconcile(key, record, item)
                 if record["fingerprint"] != expected:
@@ -528,7 +596,7 @@ class Export:
                 return item, True
             if attempt < 2:
                 backoff(self.drive.cancel, attempt)
-        raise DriveError(INTERRUPTED)
+        raise DriveError(f"{stage} · {INTERRUPTED}")
 
     def image(self, asset, note_id):
         mime, body = self.local.read(
@@ -633,11 +701,20 @@ class Export:
             raise DriveError("Account or workspace changed. Preview again.")
         state.read()
         self.begin(cancel)
-        if not state.destination and self.drive.inventory(state.partition):
-            raise DriveError(DAMAGED)
         self.ids = {r["id"]: key for key, r in state.objects.items()}
-        progress("Checking private destination…")
-        self.ensure(ROOT, ROOT_NAME, self.home, FOLDER)
+        progress(self.lookup + "Checking private destination…")
+        try:
+            if not state.destination and self.drive.inventory(state.partition):
+                raise DriveError(DAMAGED)
+            self.ensure(ROOT, ROOT_NAME, self.home, FOLDER)
+        except Conflict as error:
+            raise Conflict(
+                self.lookup + "Destination verification failed. " + str(error)
+            ) from None
+        except DriveError as error:
+            raise DriveError(
+                self.lookup + "Destination setup · " + str(error)
+            ) from None
         folders, notes = self.tree(cancel)
         buckets = {
             v["id"]: k.split(":", 1)[1]
@@ -739,4 +816,6 @@ class Export:
                 reasons.setdefault(reason, key[:8])
             details = "\n".join(f"{key} · {reason}" for reason, key in reasons.items())
             raise Conflict(f"{result} · {len(issues)} pending\n{details}")
+        if self.lookup:
+            result += " · " + self.lookup + "Placement verified via root alias."
         return "Export complete · " + result

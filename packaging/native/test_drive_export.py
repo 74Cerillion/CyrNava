@@ -39,6 +39,7 @@ class MockDrive:
         self.bodies = {}
         self.calls = []
         self.ids = 0
+        self.home = (200, {"id": "home"})
         self.errors = []
         self.on_commit = None
         self.fail_create = False
@@ -70,12 +71,17 @@ class MockDrive:
                             dict(id=k)
                             for k, v in self.files.items()
                             if v["appProperties"]["cyrSet"] in query
+                            and (
+                                "'root' in parents" not in query
+                                or v["parents"] == ["home"]
+                            )
                         ]
                     ),
                 )
             key = endpoint.path.split("/")[-1]
             if key == "root":
-                return self.reply(200, dict(id="home", ownedByMe=True, trashed=False))
+                assert parse_qs(endpoint.query)["fields"] == ["id"]
+                return self.reply(*self.home)
             return (
                 self.reply(200, self.files[key])
                 if key in self.files
@@ -102,6 +108,9 @@ class MockDrive:
         key = meta["id"]
         if key in self.files:
             return self.reply(409)
+        if meta["appProperties"]["cyrKey"] == engine.ROOT:
+            assert "parents" not in meta and meta["mimeType"] == client.FOLDER
+            meta["parents"] = ["home"]
         assert "permissions" not in meta and len(meta["parents"]) == 1
         entry = dict(meta, ownedByMe=True, shared=False, trashed=False, version="1")
         if payload is not None:
@@ -287,6 +296,162 @@ class ExportTests(unittest.TestCase):
         with self.assertRaises(client.Conflict):
             self.export()
         self.assertEqual(len(self.remote.files), 2)
+
+    def test_root_id_only_and_default_parent(self):
+        self.assertIn("2 new", self.export())
+        root = self.remote.item(engine.ROOT)
+        self.assertEqual(root["parents"], ["home"])
+        self.assertEqual(self.state().objects[engine.ROOT]["parent"], "home")
+        self.remote.home = (404, {})
+        self.assertIn("2 unchanged", self.export())
+        self.assertEqual(self.remote.ids, 8)
+
+    def test_unreadable_root_confirm_alias_and_recover_after_visibility_change(self):
+        self.remote.home = (404, {"error": {"message": "private-provider-detail"}})
+        result = self.export()
+        self.assertIn("404", result)
+        self.assertNotIn("private-provider-detail", result)
+        before = deepcopy(self.remote.files)
+        self.assertIn("2 unchanged", self.export())
+        self.remote.home = (200, {"id": "home"})
+        self.assertIn("2 unchanged", self.export())
+        self.state().path.unlink()
+        self.exporter().recover(self.cancel)
+        self.assertIn("2 unchanged", self.export())
+        self.assertEqual(self.remote.files, before)
+
+    def test_missing_root_id_is_not_proof_of_placement(self):
+        self.remote.home = (200, {})
+
+        def move(meta, cancel):
+            self.remote.item(engine.ROOT)["parents"] = ["elsewhere"]
+
+        self.remote.on_commit = move
+        with self.assertRaisesRegex(
+            client.Conflict, "ID missing.*directly under My Drive"
+        ):
+            self.export()
+        self.assertFalse(self.remote.bodies)
+        self.assertEqual(len(self.remote.files), 1)
+        self.assertFalse(self.state().objects[engine.ROOT]["version"])
+
+    def test_invalid_root_and_authorization_errors_are_redacted(self):
+        self.remote.home = (200, {"id": "bad/identifier"})
+        with self.assertRaisesRegex(DriveError, "root ID unexpected"):
+            self.export()
+        self.remote.home = (
+            403,
+            {
+                "error": {
+                    "errors": [{"reason": "insufficientPermissions"}],
+                    "message": "private-provider-detail",
+                }
+            },
+        )
+        with self.assertRaisesRegex(
+            DriveError, "root lookup failed.*Insufficient Drive authorization"
+        ) as caught:
+            self.export()
+        self.assertNotIn("private-provider-detail", str(caught.exception))
+        self.assertFalse(self.remote.files)
+        self.assertFalse(self.state().path.exists())
+
+    def test_unverified_app_destination_never_receives_content(self):
+        self.remote.home = (404, {})
+        self.remote.on_commit = lambda meta, cancel: self.remote.item(
+            engine.ROOT
+        ).update(shared=True)
+        with self.assertRaisesRegex(
+            client.Conflict, "Destination verification.*privacy"
+        ):
+            self.export()
+        root = self.remote.item(engine.ROOT)
+        root["shared"] = False
+        for field in ("shared", "ownedByMe", "trashed", "parents", "version"):
+            value = root.pop(field)
+            with (
+                self.subTest(field=field),
+                self.assertRaisesRegex(client.Conflict, "Destination verification"),
+            ):
+                self.export()
+            root[field] = value
+        root["ownedByMe"] = False
+        with self.assertRaisesRegex(client.Conflict, "ownership"):
+            self.export()
+        self.assertEqual(self.remote.ids, 1)
+        self.assertFalse(self.remote.bodies)
+
+    def test_alias_reservation_after_interrupted_create(self):
+        self.remote.home = (404, {})
+        self.remote.on_commit = lambda meta, cancel: cancel.set()
+        with self.assertRaisesRegex(DriveError, "cancelled"):
+            self.export()
+        reserved = self.state().destination
+        self.assertFalse(self.state().objects[engine.ROOT]["version"])
+        self.remote.on_commit = None
+        self.cancel.clear()
+        self.remote.home = (200, {"id": "home"})
+        self.assertIn("2 new", self.export())
+        self.assertEqual(self.state().destination, reserved)
+        self.assertEqual(self.remote.ids, 8)
+
+    def test_creation_and_upload_stage_diagnostics(self):
+        original = self.remote.exchange
+
+        def refused(url, *args, **kwargs):
+            if kwargs["method"] == "POST":
+                return self.remote.reply(
+                    403, {"error": {"message": "private-provider-detail"}}
+                )
+            return original(url, *args, **kwargs)
+
+        with patch.object(client, "exchange", refused):
+            with self.assertRaisesRegex(
+                DriveError, "Destination creation failed.*403"
+            ) as caught:
+                self.export()
+        self.assertNotIn("private-provider-detail", str(caught.exception))
+        self.assertFalse(self.remote.files)
+        self.remote.on_commit = lambda meta, cancel: setattr(
+            self.remote, "fail_create", True
+        )
+        with self.assertRaisesRegex(DriveError, "File upload.*unconfirmed"):
+            self.export("note", self.other["id"])
+        self.assertEqual(len(self.remote.files), 1)
+        self.assertFalse(self.remote.bodies)
+
+    def test_concrete_root_must_match_and_children_stay_private(self):
+        self.export()
+        root = self.remote.item(engine.ROOT)
+        root["parents"] = ["unexpected"]
+        with self.assertRaisesRegex(client.Conflict, "directly under My Drive"):
+            self.export()
+        root["parents"] = ["home"]
+        del self.remote.item("note:" + self.other["id"])["shared"]
+        with self.assertRaisesRegex(client.Conflict, "privacy unverified"):
+            self.export()
+        self.assertEqual(self.remote.ids, 8)
+
+    def test_alias_inventory_must_be_conclusive(self):
+        self.remote.home = (404, {})
+        original = self.remote.exchange
+
+        def incomplete(url, *args, **kwargs):
+            query = parse_qs(urlsplit(url).query).get("q", [""])[0]
+            if "'root' in parents" in query:
+                self.assertIn(self.exporter().state.partition, query)
+                return self.remote.reply(200, dict(incompleteSearch=True, files=[]))
+            return original(url, *args, **kwargs)
+
+        with (
+            patch.object(client, "exchange", incomplete),
+            self.assertRaisesRegex(DriveError, "404.*Incomplete Drive inventory"),
+        ):
+            self.export()
+        self.assertFalse(self.remote.bodies)
+        self.assertEqual(self.remote.ids, 1)
+        self.assertIn("2 new", self.export())
+        self.assertEqual(self.remote.ids, 8)
 
     def test_missing_image(self):
         self.missing = True

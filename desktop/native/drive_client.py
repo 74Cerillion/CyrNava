@@ -158,10 +158,24 @@ class Drive:
             )
             if not (limited or status in (408, 429, 500, 502, 503, 504)):
                 if status == 403:
+                    if any(
+                        reason in raw
+                        for reason in (
+                            b"insufficientPermissions",
+                            b"insufficientFilePermissions",
+                            b"appNotAuthorizedToFile",
+                            b"ACCESS_TOKEN_SCOPE_INSUFFICIENT",
+                        )
+                    ):
+                        raise DriveError(
+                            "Insufficient Drive authorization (403). Check access."
+                        )
                     raise DriveError(
-                        "Drive denied access. Check permissions and quota."
+                        "Drive denied access (403). Check permissions and quota."
                     )
-                raise DriveError("Drive rejected the request. Check access and retry.")
+                raise DriveError(
+                    f"Drive rejected the request (HTTP {status}). Check access."
+                )
             if method != "GET" or attempt == 2:
                 raise Temporary(RETRY)
             backoff(self.cancel, attempt)
@@ -172,16 +186,20 @@ class Drive:
         return remote_id(data["ids"][0])
 
     def get(self, identifier):
-        result = self.call(FILES + "/" + remote_id(identifier) + "?fields=" + FIELDS)
+        # My Drive is a placement reference, never an export object.
+        fields = "id" if identifier == "root" else FIELDS
+        result = self.call(FILES + "/" + remote_id(identifier) + "?fields=" + fields)
         return result[0] if result else None
 
-    def inventory(self, partition):
+    def inventory(self, partition, *, at_root=False):
         query = {
             "q": "appProperties has { key='cyrSet' and value='" + partition + "' }",
             "spaces": "drive",
             "fields": "nextPageToken,incompleteSearch,files(id)",
             "pageSize": 100,
         }
+        if at_root:
+            query["q"] += " and 'root' in parents"
         ids = set()
         while True:
             data, _ = self.call(FILES + "?" + urlencode(query))
