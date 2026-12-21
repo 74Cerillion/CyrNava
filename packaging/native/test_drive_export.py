@@ -8,6 +8,7 @@ import threading
 import time
 import unittest
 from copy import deepcopy
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
@@ -451,6 +452,159 @@ class ExportTests(unittest.TestCase):
         self.assertFalse(self.remote.bodies)
         self.assertEqual(self.remote.ids, 1)
         self.assertIn("2 new", self.export())
+        self.assertEqual(self.remote.ids, 8)
+
+    def test_partial_png_then_root_version_masks_note_and_can_resume(self):
+        def advance(meta, cancel):
+            if meta["appProperties"]["cyrKey"].startswith("asset:"):
+                self.remote.item(engine.ROOT)["version"] = "2"
+
+        self.remote.home = (404, {})
+        self.remote.on_commit = advance
+        with self.assertRaisesRegex(
+            client.Conflict, "Export root.*pre-upload.*version"
+        ) as err:
+            self.export("note", self.note["id"])
+        self.assertIn("final check", str(err.exception))
+        state = self.state()
+        note = state.objects["note:" + self.note["id"]]
+        self.assertFalse(note["version"])
+        self.assertEqual(state.objects["asset:" + self.asset]["version"], "1")
+        self.assertNotIn(note["id"], self.remote.files)
+        reserved = self.remote.ids
+        plan = self.exporter().preview("note", self.note["id"], self.cancel)
+        with self.assertRaisesRegex(client.Conflict, "version advanced"):
+            self.export(plan=plan)
+        self.remote.calls.clear()
+        approved = replace(plan, reviewed_folders=frozenset({(state.destination, "2")}))
+        self.assertIn("1 new", self.export(plan=approved))
+        self.assertEqual(self.remote.ids, reserved)
+        self.assertIn(note["id"], self.remote.files)
+        self.assertEqual(sum(m == "POST" for m, _ in self.remote.calls), 1)
+        self.assertIn("1 unchanged", self.export(plan=plan))
+
+    def test_folder_review_is_exact_and_cannot_authorize_file_changes(self):
+        self.export()
+        root = self.remote.item(engine.ROOT)
+        plan = self.exporter().preview("workspace", None, self.cancel)
+        note = self.remote.item("note:" + self.note["id"])
+        plan = replace(
+            plan, reviewed_folders=frozenset({(root["id"], "2"), (note["id"], "2")})
+        )
+        self.remote.calls.clear()
+        root["version"] = "3"
+        with self.assertRaisesRegex(client.Conflict, "version"):
+            self.export(plan=plan)
+        root["version"] = "2"
+        root["name"] = "changed"
+        with self.assertRaisesRegex(client.Conflict, "name mismatch"):
+            self.export(plan=plan)
+        root["name"] = engine.ROOT_NAME
+        root["shared"] = True
+        with self.assertRaisesRegex(client.Conflict, "privacy"):
+            self.export(plan=plan)
+        root["shared"] = False
+        note["version"] = "2"
+        with self.assertRaisesRegex(client.Conflict, "Markdown.*version mismatch"):
+            self.export(plan=plan)
+        self.assertTrue(all(m == "GET" for m, _ in self.remote.calls))
+
+    def test_delayed_checksum_readback_never_reposts(self):
+        original = self.remote.exchange
+        missed = []
+
+        def delayed(url, *args, **kwargs):
+            response = original(url, *args, **kwargs)
+            item = json.loads(response[1])
+            if item.get("mimeType") == "text/markdown":
+                if len(missed) < 2:
+                    missed.append(True)
+                    item.pop("sha256Checksum")
+                else:
+                    item["sha256Checksum"] = item["sha256Checksum"].upper()
+                return self.remote.reply(200, item)
+            return response
+
+        with patch.object(client, "exchange", delayed):
+            self.assertIn("1 new", self.export("note", self.other["id"]))
+        self.assertEqual(len(missed), 2)
+        self.assertEqual(sum(m == "POST" for m, _ in self.remote.calls), 2)
+        self.assertIn("1 unchanged", self.export("note", self.other["id"]))
+
+    def test_partial_remote_markdown_recovers_with_read_only_retry(self):
+        def incomplete(meta, cancel):
+            if meta.get("mimeType") == "text/markdown":
+                self.remote.item("note:" + self.note["id"]).pop("sha256Checksum")
+
+        self.remote.on_commit = incomplete
+        with self.assertRaisesRegex(
+            client.Conflict, "Markdown.*post-create.*sha256Checksum unavailable"
+        ):
+            self.export("note", self.note["id"])
+        record = self.state().objects["note:" + self.note["id"]]
+        self.assertFalse(record["version"])
+        self.assertFalse(self.state().last)
+        self.remote.calls.clear()
+        item = self.remote.files[record["id"]]
+        item["sha256Checksum"] = "a" * 64
+        with self.assertRaisesRegex(
+            client.Conflict, "Markdown.*resume.*sha256Checksum mismatch"
+        ):
+            self.export("note", self.note["id"])
+        item["sha256Checksum"] = hashlib.sha256(
+            self.remote.bodies[item["id"]]
+        ).hexdigest()
+        self.assertIn("1 unchanged", self.export("note", self.note["id"]))
+        self.assertTrue(self.state().last)
+        self.assertTrue(all(m == "GET" for m, _ in self.remote.calls))
+
+    def test_field_specific_drift_is_redacted(self):
+        self.export()
+        item = self.remote.item("asset:" + self.asset)
+        self.remote.calls.clear()
+        for field in (
+            "parents",
+            "mimeType",
+            "name",
+            "sha256Checksum",
+            "version",
+            "cyrKey",
+            "cyrHash",
+            "cyrSet",
+            "cyrRevision",
+        ):
+            target = item["appProperties"] if field.startswith("cyr") else item
+            old = target[field]
+            target[field] = (
+                ["private-marker"] if field == "parents" else "private-marker"
+            )
+            with self.subTest(field=field), self.assertRaises(client.Conflict) as err:
+                self.export("note", self.note["id"])
+            report = str(err.exception)
+            self.assertIn("Screenshot", report)
+            self.assertIn(field, report)
+            self.assertNotIn("private-marker", report)
+            self.assertNotIn(item["id"], report)
+            target[field] = old
+        self.assertTrue(all(m == "GET" for m, _ in self.remote.calls))
+
+    def test_post_create_visibility_delay_only_gets(self):
+        original = self.remote.exchange
+
+        def delayed(url, *args, **kwargs):
+            if any(urlsplit(url).path.endswith("/" + i) for i in self.remote.files):
+                return self.remote.reply(404)
+            return original(url, *args, **kwargs)
+
+        with (
+            patch.object(client, "exchange", delayed),
+            self.assertRaisesRegex(DriveError, "unconfirmed"),
+        ):
+            self.export()
+        self.assertEqual(sum(m == "POST" for m, _ in self.remote.calls), 1)
+        reserved = self.state().destination
+        self.export()
+        self.assertEqual(self.state().destination, reserved)
         self.assertEqual(self.remote.ids, 8)
 
     def test_missing_image(self):

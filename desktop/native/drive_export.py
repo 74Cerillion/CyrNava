@@ -83,6 +83,8 @@ class Preview:
     notes: dict
     images: dict
     title: str
+    # Only exact folder ID/version pairs from an explicitly approved review.
+    reviewed_folders: frozenset[tuple[str, str]] = frozenset()
 
     def describe(self):
         counts = [
@@ -156,7 +158,7 @@ class Manifest:
     def destination(self):
         return self.objects.get(ROOT, {}).get("id", "")
 
-    def read(self):
+    def read(self, *, repair=True):
         try:
             if self.path.is_symlink() or self.pin.is_symlink():
                 raise ValueError
@@ -181,6 +183,8 @@ class Manifest:
             # A crash between reserving one ID and pinning it precedes any POST.
             pin = self.load_pin() if self.pin.exists() else ""
             if pin != inventory_hash(objects):
+                if not repair:
+                    raise ValueError
                 pending = data["reservation"]
                 previous = {k: r for k, r in objects.items() if k != pending}
                 if not pending:
@@ -241,8 +245,10 @@ def private(item):
         raise Conflict("Drive ownership unverified. Check the account and owner.")
     if item.get("shared") is not False:
         raise Conflict("Drive privacy unverified. Check that sharing is restricted.")
-    if item.get("trashed") is not False or not item.get("version"):
-        raise Conflict("Drive trash status or version unverified. Check Drive.")
+    if item.get("trashed") is not False:
+        raise Conflict("Drive trashed flag unverified. Check Drive.")
+    if not item.get("version"):
+        raise Conflict("Drive version unavailable. Retry verification.")
     remote_id(item.get("id"))
     parents = item.get("parents")
     if not isinstance(parents, list) or len(parents) != 1:
@@ -250,29 +256,96 @@ def private(item):
     remote_id(parents[0])
 
 
-def verify(item, partition, key, record):
+def object_type(key):
+    return {
+        "root": "Export root",
+        "folder": "Folder",
+        "assets": "Assets folder",
+        "images": "Image folder",
+        "asset": "Screenshot",
+        "note": "Markdown",
+    }.get(key.partition(":")[0], "Drive object")
+
+
+class FolderAdvance(Conflict):
+    """All tracked fields match apart from a higher server folder version."""
+
+
+def verify(item, partition, key, record, operation="verification"):
+    label = f"{object_type(key)} · {operation}"
     if not item:
-        raise Conflict(MISSING)
-    private(item)
-    tags = item.get("appProperties", {})
+        raise Conflict(f"{label} · {MISSING}")
+    try:
+        private(item)
+    except DriveError as error:
+        raise Conflict(f"{label} · {error}") from None
+
+    def mismatch(field):
+        raise Conflict(f"{label} · {field} mismatch. {DRIFT}")
+
+    if record["id"] != item["id"]:
+        mismatch("id")
+    if record["parent"] != item["parents"][0]:
+        mismatch("parents")
+    tags = item.get("appProperties")
+    if not isinstance(tags, dict):
+        mismatch("appProperties")
+    for field, expected in (
+        ("cyrKey", key),
+        ("cyrSet", partition),
+        ("cyrRevision", str(record["revision"])),
+        ("cyrHash", record["fingerprint"]),
+    ):
+        if tags.get(field) != expected:
+            mismatch("appProperties." + field)
+
+    mime = item.get("mimeType")
+    kind = key.partition(":")[0]
+    folder = kind in ("root", "folder", "assets", "images")
+    if (folder and mime != FOLDER) or (kind == "note" and mime != "text/markdown"):
+        mismatch("mimeType")
+    checksum = item.get("sha256Checksum", "")
+    if not folder and not checksum:
+        raise Conflict(f"{label} · sha256Checksum unavailable. Retry verification.")
+    if not isinstance(checksum, str) or checksum.lower() != record["sha256"].lower():
+        mismatch("sha256Checksum")
     actual = fingerprint(
         item["id"],
         item.get("name"),
         item["parents"][0],
-        item.get("mimeType"),
-        item.get("sha256Checksum", ""),
+        mime,
+        checksum.lower(),
         record["revision"],
     )
-    if (
-        record["id"] != item["id"]
-        or actual != record["fingerprint"]
-        or (record["version"] and item["version"] != record["version"])
-        or tags.get("cyrKey") != key
-        or tags.get("cyrSet") != partition
-        or tags.get("cyrHash") != actual
-        or tags.get("cyrRevision") != str(record["revision"])
-    ):
-        raise Conflict(DRIFT)
+    if actual != record["fingerprint"]:
+        if kind == "asset":
+            # Only diagnose the field. Never accept a different MIME type.
+            for possible in ("image/png", "image/jpeg", "image/webp"):
+                if (
+                    fingerprint(
+                        item["id"],
+                        item.get("name"),
+                        record["parent"],
+                        possible,
+                        checksum.lower(),
+                        record["revision"],
+                    )
+                    == record["fingerprint"]
+                ):
+                    mismatch("mimeType")
+        mismatch("name")
+    prior, version = record["version"], item["version"]
+    if prior and prior != version:
+        if (
+            folder
+            and isinstance(version, str)
+            and isinstance(prior, str)
+            and re.fullmatch(r"[0-9]{1,20}", version)
+            and re.fullmatch(r"[0-9]{1,20}", prior)
+            and int(version) > int(prior)
+        ):
+            raise FolderAdvance(f"{label} · version advanced. Review folder metadata.")
+        mismatch("version")
 
 
 class Export:
@@ -281,6 +354,7 @@ class Export:
         self.local = SavedWorkspace(backend)
         self.connection = connection
         self.grant = connection.grant
+        self.reviewed_folders = frozenset()
         self.generation = profile.selection
         self.state = Manifest(profile, self.grant)
 
@@ -401,11 +475,14 @@ class Export:
         if self.resolved and self.home not in ("root", self.resolved):
             raise Conflict(PLACEMENT)
 
-    def destination_item(self, item, *, recovering=False):
+    def destination_item(self, item, operation, *, recovering=False):
         """Verify the real parent before interpreting an alias in a fingerprint."""
         if item is None:
             return None
-        private(item)
+        try:
+            private(item)
+        except DriveError as error:
+            raise Conflict(f"Export root · {operation} · {error}") from None
         parent = item["parents"][0]
         if not self.resolved:
             # The filter is limited to this app partition, not a My Drive listing.
@@ -439,7 +516,7 @@ class Export:
                 tags = item["appProperties"]
                 key = tags["cyrKey"]
                 if key == ROOT:
-                    item = self.destination_item(item, recovering=True)
+                    item = self.destination_item(item, "recovery", recovering=True)
                 if key in state.objects:
                     raise ValueError
                 record = dict(
@@ -450,7 +527,7 @@ class Export:
                     revision=int(tags["cyrRevision"]),
                     sha256=item.get("sha256Checksum", ""),
                 )
-                verify(item, state.partition, key, record)
+                verify(item, state.partition, key, record, "recovery")
                 state.objects[key] = record
             if (
                 not state.destination
@@ -472,35 +549,79 @@ class Export:
         state.save()
         return "Verified mappings recovered. Preview again before exporting."
 
-    def ancestry(self, parent):
+    def metadata(self, key, identifier):
+        # Retry only reads of incomplete metadata. Never retry a mismatch as a write.
+        for attempt in range(3):
+            item = self.drive.get(identifier)
+            if item is None:
+                if attempt:
+                    raise Conflict(
+                        f"{object_type(key)} · metadata read · visibility lost."
+                    )
+                return None
+            tags = item.get("appProperties")
+            if (
+                item.get("version")
+                and isinstance(tags, dict)
+                and all(
+                    k in tags for k in ("cyrHash", "cyrKey", "cyrSet", "cyrRevision")
+                )
+                and (
+                    not key.startswith(("asset:", "note:"))
+                    or item.get("sha256Checksum")
+                )
+            ):
+                break
+            if attempt < 2:
+                backoff(self.drive.cancel, attempt)
+        return item
+
+    def verified(self, item, key, record, operation):
+        try:
+            verify(item, self.state.partition, key, record, operation)
+        except FolderAdvance:
+            # A separate owner review can authorize only the exact version seen.
+            # Recheck the whole record including the resolved parent on this GET.
+            if (record["id"], item["version"]) not in self.reviewed_folders:
+                raise
+            record["version"] = item["version"]
+
+    def ancestry(self, parent, operation="pre-upload"):
         while parent != self.home:
             key = self.ids[parent]
             record = self.state.objects[key]
-            item = self.drive.get(parent)
+            item = self.metadata(key, parent)
             if key == ROOT:
-                item = self.destination_item(item)
-            verify(item, self.state.partition, key, record)
+                item = self.destination_item(item, operation)
+            self.verified(item, key, record, operation)
             parent = record["parent"]
 
-    def reconcile(self, key, record, item):
+    def reconcile(self, key, record, item, operation="resume"):
         """Only acknowledge one of the exact payloads proposed for this ID."""
         if key == ROOT:
-            item = self.destination_item(item)
+            item = self.destination_item(item, operation)
         if record["version"]:
-            verify(item, self.state.partition, key, record)
+            self.verified(item, key, record, operation)
             return
         if item is None:
             return
-        private(item)
+        try:
+            private(item)
+        except DriveError as error:
+            raise Conflict(f"{object_type(key)} · {operation} · {error}") from None
         previous = record["fingerprint"]
-        actual = item.get("appProperties", {}).get("cyrHash")
+        tags = item.get("appProperties")
+        actual = tags.get("cyrHash") if isinstance(tags, dict) else None
         candidate = record.copy()
         attempts = candidate.pop("attempts", {})
         if actual != previous:
-            if actual not in attempts:
-                raise Conflict(DRIFT)
+            if not isinstance(actual, str) or actual not in attempts:
+                raise Conflict(
+                    f"{object_type(key)} · {operation} · "
+                    f"appProperties.cyrHash not reserved. {DRIFT}"
+                )
             candidate.update(attempts[actual], fingerprint=actual)
-        verify(item, self.state.partition, key, candidate)
+        verify(item, self.state.partition, key, candidate, operation)
         candidate["version"] = item["version"]
         record.clear()
         record.update(candidate)
@@ -518,7 +639,7 @@ class Export:
         identifier = record["id"] if record else self.drive.reserve()
         expected = fingerprint(identifier, name, parent, mime, checksum, revision)
         if record:
-            item = self.drive.get(identifier)
+            item = self.metadata(key, identifier)
             self.reconcile(key, record, item)
             if item:
                 if record["fingerprint"] != expected:
@@ -535,7 +656,9 @@ class Export:
                 state.save()
         else:
             if identifier in self.ids:
-                raise Conflict(DRIFT)
+                raise Conflict(
+                    f"{object_type(key)} · reservation · duplicate id. {DRIFT}"
+                )
             record = dict(
                 id=identifier,
                 version="",
@@ -579,18 +702,28 @@ class Export:
         for attempt in range(3):
             try:
                 self.drive.create(meta, body, before_write)
+                accepted = True
             except Temporary:
-                pass
+                accepted = False
             except Conflict:
                 raise
             except DriveError as error:
                 raise DriveError(f"{stage} failed. {error}") from None
             try:
-                item = self.drive.get(identifier)
+                item = self.metadata(key, identifier)
+                if accepted and item is None:
+                    # A successful create with delayed visibility needs GETs only.
+                    for delay in range(2):
+                        backoff(self.drive.cancel, delay)
+                        item = self.metadata(key, identifier)
+                        if item is not None:
+                            break
+                    if item is None:
+                        raise DriveError(INTERRUPTED)
             except DriveError as error:
                 raise DriveError(f"{stage} unconfirmed. {error}") from None
-            if item:
-                self.reconcile(key, record, item)
+            if item is not None:
+                self.reconcile(key, record, item, "post-create")
                 if record["fingerprint"] != expected:
                     raise Conflict(BLOCKED)
                 return item, True
@@ -623,7 +756,9 @@ class Export:
             mapped["revision"] != note.revision or mapped["parent"] != parent
         ):
             # Resolve prior commits before uploading assets for a changed note.
-            self.reconcile("note:" + key, mapped, self.drive.get(mapped["id"]))
+            self.reconcile(
+                "note:" + key, mapped, self.metadata("note:" + key, mapped["id"])
+            )
             if mapped["version"] and (
                 mapped["revision"] != note.revision or mapped["parent"] != parent
             ):
@@ -676,8 +811,14 @@ class Export:
             for asset in images:
                 ref = "asset:" + asset
                 record = self.state.objects[ref]
-                self.ancestry(record["parent"])
-                verify(self.drive.get(record["id"]), self.state.partition, ref, record)
+                self.ancestry(record["parent"], "before Markdown")
+                verify(
+                    self.metadata(ref, record["id"]),
+                    self.state.partition,
+                    ref,
+                    record,
+                    "before Markdown",
+                )
             current()
 
         _, created = self.ensure(
@@ -700,6 +841,7 @@ class Export:
         ):
             raise DriveError("Account or workspace changed. Preview again.")
         state.read()
+        self.reviewed_folders = plan.reviewed_folders
         self.begin(cancel)
         self.ids = {r["id"]: key for key, r in state.objects.items()}
         progress(self.lookup + "Checking private destination…")
@@ -778,7 +920,12 @@ class Export:
             except Conflict as error:
                 issues.append((key, str(error)))
         # Check the destination again, then compare all selected revisions.
-        self.ancestry(state.destination)
+        try:
+            self.ancestry(state.destination, "final check")
+        except Conflict as error:
+            if issues:
+                raise Conflict(f"{issues[0][1]}\n{error}") from None
+            raise
         folders, notes = self.tree(cancel)
         try:
             selected, current, _ = self.selection(
@@ -811,10 +958,7 @@ class Export:
         state.save()
         result = f"{len(created)} new · {len(skipped)} unchanged"
         if issues:
-            reasons = {}
-            for key, reason in issues:
-                reasons.setdefault(reason, key[:8])
-            details = "\n".join(f"{key} · {reason}" for reason, key in reasons.items())
+            details = "\n".join(dict.fromkeys(reason for _, reason in issues))
             raise Conflict(f"{result} · {len(issues)} pending\n{details}")
         if self.lookup:
             result += " · " + self.lookup + "Placement verified via root alias."
