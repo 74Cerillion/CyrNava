@@ -1,4 +1,4 @@
-"""Read only from the owned local backend. Only create new, pre-ID'd Drive objects."""
+"""Read saved local data and publish verified files to Drive."""
 
 import http.client
 import json
@@ -129,7 +129,7 @@ class Drive:
                 status, raw = 503, b""
             self.guard()
             if status == 401:
-                if refreshed:
+                if refreshed or method == "PATCH":
                     self.connection.forget()
                     raise DriveError(RECONNECT)
                 self.connection.refresh(self.cancel)
@@ -212,8 +212,48 @@ class Drive:
                 raise DriveError("Drive inventory stalled. Retry.")
             query["pageToken"] = data["nextPageToken"]
 
+    def multipart(self, url, method, encoded, mime, body, guard):
+        boundary = secrets.token_hex(24)
+        marker = b"--" + boundary.encode()
+        multipart = (
+            marker
+            + b"\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n"
+            + encoded
+            + b"\r\n"
+            + marker
+            + b"\r\nContent-Type: "
+            + mime.encode()
+            + b"\r\n\r\n"
+            + body
+            + b"\r\n"
+            + marker
+            + b"--\r\n"
+        )
+        return self.call(
+            url + "?uploadType=multipart&fields=id",
+            method=method,
+            body=multipart,
+            content="multipart/related; boundary=" + boundary,
+            guard=guard,
+        )
+
+    def update_markdown(self, identifier, properties, body, guard):
+        """One PATCH only. The caller journals intent and verifies the result."""
+        if len(body) > 5_000_000:
+            raise Conflict("Update pending. Markdown exceeds the multipart limit.")
+        result, _ = self.multipart(
+            UPLOAD + "/" + remote_id(identifier),
+            "PATCH",
+            json.dumps({"appProperties": properties}).encode(),
+            "text/markdown",
+            body,
+            guard,
+        )
+        if result.get("id") != identifier:
+            raise Temporary("Update response ID unconfirmed.")
+
     def create(self, meta, body, guard):
-        """No update endpoint. The only PUT target is a fresh resumable session."""
+        """The only PUT target is a fresh resumable session."""
         encoded = json.dumps(meta).encode()
         if body is None:
             self.call(
@@ -226,29 +266,7 @@ class Drive:
             return
         mime = meta["mimeType"]
         if len(body) <= 5_000_000:
-            boundary = secrets.token_hex(24)
-            marker = b"--" + boundary.encode()
-            multipart = (
-                marker
-                + b"\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n"
-                + encoded
-                + b"\r\n"
-                + marker
-                + b"\r\nContent-Type: "
-                + mime.encode()
-                + b"\r\n\r\n"
-                + body
-                + b"\r\n"
-                + marker
-                + b"--\r\n"
-            )
-            self.call(
-                UPLOAD + "?uploadType=multipart&fields=id",
-                method="POST",
-                body=multipart,
-                content="multipart/related; boundary=" + boundary,
-                guard=guard,
-            )
+            self.multipart(UPLOAD, "POST", encoded, mime, body, guard)
             return
         _, location = self.call(
             UPLOAD + "?uploadType=resumable&fields=id",

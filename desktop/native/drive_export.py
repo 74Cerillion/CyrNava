@@ -13,6 +13,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from uuid import UUID
 
+from . import build_identity
 from .backend import SOURCE
 from .build_identity import APP_ID
 from .drive_auth import DriveError, digest, unique_keys
@@ -34,7 +35,7 @@ from app.documents import validate_document
 from app.drive_markdown import Screenshot, portable_stem, render_note, screenshot_path
 
 ROOT = "root:workspace"
-ROOT_NAME = "CyrNava Exports"
+ROOT_NAME = getattr(build_identity, "DRIVE_EXPORT_ROOT", "CyrNava Exports")
 CHANGED = "Local item changed. Preview again to include the latest save."
 DRIFT = "Remote change detected. Drive content preserved. Review in Drive."
 MISSING = "Drive item missing or inaccessible. Check the trash and account access."
@@ -46,6 +47,15 @@ PLACEMENT = (
 DAMAGED = "Export state missing or invalid. Use Recover mappings before retrying."
 UNPAIRED = "Cannot verify all original IDs. Restore export state before retrying."
 RENDERER = "markdown-1"
+
+
+class Pending(Conflict):
+    """No confirmed conflict, but this note cannot yet be reported as exported."""
+
+
+LIFECYCLE = (
+    "Local update pending. Rename or move unsupported. Existing Drive copy preserved."
+)
 
 
 def uid(value):
@@ -83,6 +93,10 @@ class Preview:
     notes: dict
     images: dict
     title: str
+    updates: dict
+    new: int
+    pending: int
+    interrupted: int
 
     def describe(self):
         counts = [
@@ -90,6 +104,7 @@ class Preview:
             (len(self.folders), "folder"),
             (sum(map(len, self.images.values())), "screenshot"),
         ]
+        unchanged = len(self.notes) - self.new - len(self.updates) - self.pending
         return (
             self.title
             + "\n"
@@ -97,6 +112,14 @@ class Preview:
                 f"{count} {label}" + ("s" if count != 1 else "")
                 for count, label in counts
             )
+            + f"\nLocal plan · {self.new} new · {len(self.updates)} to update · "
+            f"{unchanged} unchanged · {self.pending} pending"
+            + (
+                f"\n{self.interrupted} interrupted. Verify before retry."
+                if self.interrupted
+                else ""
+            )
+            + "\nDrive conflicts checked during export."
         )
 
 
@@ -175,6 +198,20 @@ class Manifest:
             ):
                 raise ValueError
             objects = data["objects"]
+            for key, record in objects.items():
+                if "update" in record:
+                    intent = record["update"]
+                    if (
+                        not key.startswith("note:")
+                        or not record["version"]
+                        or intent["previous"] != record["sha256"]
+                        or intent["revision"] <= record["revision"]
+                        or not all(
+                            re.fullmatch("[a-f0-9]{64}", intent[field])
+                            for field in ("previous", "sha256", "fingerprint")
+                        )
+                    ):
+                        raise ValueError
             ids = {remote_id(v["id"]) for v in objects.values()}
             if len(objects) != len(ids) or data["destination"] != objects[ROOT]["id"]:
                 raise ValueError
@@ -427,14 +464,59 @@ class Export:
             raise Conflict(CHANGED)
         return paths, notes, title
 
+    def same_path(self, path, key, note, record):
+        parent = self.state.destination
+        for folder_id, name in path:
+            folder = self.state.objects.get("folder:" + folder_id)
+            if not folder or folder["fingerprint"] != fingerprint(
+                folder["id"], portable_stem(name, folder_id), parent, FOLDER, "", 0
+            ):
+                return False
+            parent = folder["id"]
+        return record["fingerprint"] == fingerprint(
+            record["id"],
+            portable_stem(note.title, key) + ".md",
+            parent,
+            "text/markdown",
+            record["sha256"],
+            record["revision"],
+        )
+
     def preview(self, scope, identifier, cancel):
         paths, notes, title = self.selection(scope, identifier, *self.tree(cancel))
-        images = {}
+        self.state.read()
+        images, updates = {}, {}
+        new = pending = interrupted = 0
         for key, summary in notes.items():
             note = self.note(summary, cancel)
             images[key] = sorted(set(references(note.document_json)))
+            record = self.state.objects.get("note:" + key)
+            if not record:
+                new += 1
+                continue
+            if "update" in record or not record["version"]:
+                interrupted += 1
+            path = paths.get(summary["folder_id"], ())
+            if (
+                not record["version"]
+                or not self.same_path(path, key, note, record)
+                or note.revision < record["revision"]
+            ):
+                pending += 1
+            elif note.revision > record["revision"]:
+                updates[key] = record["fingerprint"]
         return Preview(
-            self.state.partition, scope, identifier, paths, notes, images, title
+            self.state.partition,
+            scope,
+            identifier,
+            paths,
+            notes,
+            images,
+            title,
+            updates,
+            new,
+            pending,
+            interrupted,
         )
 
     def guard_note(self, plan, key):
@@ -644,7 +726,7 @@ class Export:
             self.reconcile(key, record, item)
             if item:
                 if record["fingerprint"] != expected:
-                    raise Conflict(BLOCKED)
+                    raise Pending(LIFECYCLE if key.startswith("folder:") else BLOCKED)
                 return item, False
             # A 404 does not prove absence. Retry CREATE only, with the
             # original ID, and retain evidence for any delayed earlier result.
@@ -744,6 +826,82 @@ class Export:
             raise Conflict("Invalid screenshot. Check saved images before retrying.")
         return mime, body
 
+    def reconcile_update(self, ref, record, item):
+        """Only promote an exact intended revision. Keep the old baseline otherwise."""
+        intent = record["update"]
+        if not item or not item.get("sha256Checksum"):
+            raise Pending(
+                "Markdown update pending. Cannot verify the file or checksum."
+            )
+        if item["sha256Checksum"].lower() != intent["sha256"]:
+            self.verified(item, ref, record, "update recovery")
+            return False
+        candidate = dict(
+            record,
+            fingerprint=intent["fingerprint"],
+            revision=intent["revision"],
+            sha256=intent["sha256"],
+        )
+        candidate.pop("update")
+        if not verify(
+            item, self.state.partition, ref, candidate, "update verification"
+        ):
+            raise Pending("Markdown update pending. Revision advancement unverified.")
+        self.ancestry(record["parent"], "update verification")
+        self.drive.guard()
+        previous = record["fingerprint"]
+        candidate["version"] = item["version"]
+        record.clear()
+        record.update(candidate)
+        self.state.save(reservation=ref, replaces=previous)
+        return True
+
+    def replace_note(self, ref, record, name, body, revision, guard):
+        """Same-ID Markdown only. Preflight cannot exclude a racing remote writer."""
+        identifier = record["id"]
+        checksum = hashlib.sha256(body).hexdigest()
+        expected = fingerprint(
+            identifier, name, record["parent"], "text/markdown", checksum, revision
+        )
+        properties = dict(
+            cyrSet=self.state.partition,
+            cyrKey=ref,
+            cyrHash=expected,
+            cyrRevision=str(revision),
+        )
+
+        def preflight():
+            self.ancestry(record["parent"], "before update")
+            guard()
+            if self.profile.selection != self.generation:
+                raise Pending(CHANGED)
+            item = self.metadata(ref, identifier)
+            self.verified(item, ref, record, "before update")
+            self.drive.guard()
+            # The confirmed fields remain intact. A crash before the PATCH
+            # therefore has the same recovery path as a lost response.
+            record["update"] = dict(
+                previous=record["sha256"],
+                sha256=checksum,
+                revision=revision,
+                fingerprint=expected,
+            )
+            self.state.save()
+
+        try:
+            self.drive.update_markdown(identifier, properties, body, preflight)
+            item = self.metadata(ref, identifier)
+            if not self.reconcile_update(ref, record, item):
+                raise Pending(
+                    "Update pending. Drive still reports the previous revision."
+                )
+        except Conflict:
+            raise
+        except DriveError as error:
+            raise DriveError(
+                "Markdown update pending. Preview again to verify. " + str(error)
+            ) from None
+
     def export_note(self, plan, key):
         def current():
             return self.guard_note(plan, key)
@@ -752,18 +910,31 @@ class Export:
         path = plan.folders.get(note.folder_id, ())
         folder = "folder:" + note.folder_id if note.folder_id else ROOT
         parent = self.state.objects[folder]["id"]
-        mapped = self.state.objects.get("note:" + key)
+        ref = "note:" + key
+        mapped = self.state.objects.get(ref)
+        recovered = False
+        updating = False
         if mapped and (
-            mapped["revision"] != note.revision or mapped["parent"] != parent
+            "update" in mapped
+            or mapped["revision"] != note.revision
+            or mapped["parent"] != parent
         ):
-            # Resolve prior commits before uploading assets for a changed note.
-            self.reconcile(
-                "note:" + key, mapped, self.metadata("note:" + key, mapped["id"])
-            )
-            if mapped["version"] and (
-                mapped["revision"] != note.revision or mapped["parent"] != parent
-            ):
-                raise Conflict(BLOCKED)
+            item = self.metadata(ref, mapped["id"])
+            if "update" in mapped:
+                recovered = self.reconcile_update(ref, mapped, item)
+            else:
+                self.reconcile(ref, mapped, item)
+            if mapped["version"]:
+                if not self.same_path(path, key, note, mapped):
+                    raise Pending(LIFECYCLE)
+                if mapped["revision"] != note.revision:
+                    if (
+                        recovered
+                        or note.revision < mapped["revision"]
+                        or plan.updates.get(key) != mapped["fingerprint"]
+                    ):
+                        raise Pending(BLOCKED + " Preview again.")
+                    updating = True
         names = [name for _, name in path]
         images = {}
         # Check every referenced asset before creating any note-specific objects.
@@ -821,19 +992,29 @@ class Export:
                 )
             current()
 
-        _, created = self.ensure(
-            "note:" + key,
-            portable_stem(note.title, key) + ".md",
-            parent,
-            "text/markdown",
-            markdown,
-            note.revision,
-            before_markdown,
-        )
+        name = portable_stem(note.title, key) + ".md"
+        if updating:
+            self.replace_note(
+                ref, mapped, name, markdown, note.revision, before_markdown
+            )
+            result = "updated"
+        else:
+            _, created = self.ensure(
+                ref,
+                name,
+                parent,
+                "text/markdown",
+                markdown,
+                note.revision,
+                before_markdown,
+            )
+            result = "new" if created else "updated" if recovered else "unchanged"
         current()
-        return created
+        return result
 
-    def run(self, plan, cancel, progress):
+    def run(self, plan, cancel, progress, *, confirm_updates=False):
+        if plan.updates and not confirm_updates:
+            raise DriveError("Confirm the previewed Markdown updates before exporting.")
         state = self.state
         if (
             plan.partition != state.partition
@@ -876,7 +1057,15 @@ class Export:
         pending = set(state.pending)
         blocked = set()
         issues = []
-        created, skipped = set(), set()
+        results = {"new": set(), "updated": set(), "unchanged": set()}
+        conflicts = set()
+
+        def counts():
+            return (
+                f"{len(results['new'])} new · {len(results['unchanged'])} unchanged"
+                f" · {len(results['updated'])} updated"
+            )
+
         for index, (key, path) in enumerate(
             sorted(plan.folders.items(), key=lambda pair: len(pair[1])), 1
         ):
@@ -900,9 +1089,7 @@ class Export:
                 pending.add("folder:" + key)
                 issues.append((key, str(error)))
         for index, (key, note) in enumerate(plan.notes.items(), len(plan.folders) + 1):
-            progress(
-                f"{index} / {total} · {len(created)} new · {len(skipped)} unchanged"
-            )
+            progress(f"{index} / {total} · {counts()}")
             check(cancel)
             pending.add("note:" + key)
             # Before each create, ensure() persists this pending key with its ID.
@@ -911,12 +1098,14 @@ class Export:
             try:
                 if note["folder_id"] in blocked:
                     raise Conflict(BLOCKED)
-                if self.export_note(plan, key):
-                    created.add(key)
-                else:
-                    skipped.add(key)
+                results[self.export_note(plan, key)].add(key)
                 pending.discard("note:" + key)
             except Conflict as error:
+                if not isinstance(error, Pending) and str(error) not in (
+                    BLOCKED,
+                    CHANGED,
+                ):
+                    conflicts.add(key)
                 issues.append((key, str(error)))
         # Check the destination again, then compare all selected revisions.
         try:
@@ -940,8 +1129,8 @@ class Export:
             issues.append((key, CHANGED))
         for key, summary in plan.notes.items():
             if notes.get(key) != summary and "note:" + key not in pending:
-                created.discard(key)
-                skipped.discard(key)
+                for group in results.values():
+                    group.discard(key)
                 pending.add("note:" + key)
                 issues.append((key, CHANGED))
         for key, path in plan.folders.items():
@@ -955,10 +1144,14 @@ class Export:
         if not issues:
             state.last = datetime.now(timezone.utc).isoformat(timespec="seconds")
         state.save()
-        result = f"{len(created)} new · {len(skipped)} unchanged"
+        result = counts()
         if issues:
             details = "\n".join(dict.fromkeys(reason for _, reason in issues))
-            raise Conflict(f"{result} · {len(issues)} pending\n{details}")
+            remaining = sum(("note:" + key) in pending for key in plan.notes)
+            raise Conflict(
+                f"{result} · {remaining} notes pending "
+                f"({len(conflicts)} conflicts)\n{details}"
+            )
         if self.lookup:
             result += " · Private destination verified in My Drive."
         return "Export complete · " + result

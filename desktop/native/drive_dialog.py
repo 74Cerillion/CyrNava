@@ -19,7 +19,7 @@ from PySide6.QtWidgets import (
 )
 
 from .drive_auth import CANCELLED, Connection, DriveError
-from .drive_export import DAMAGED, ROOT, Export, Manifest
+from .drive_export import DAMAGED, ROOT, ROOT_NAME, Export, Manifest
 
 
 class Job(QThread):
@@ -219,7 +219,7 @@ class DriveDialog(QDialog):
         self.exports.setEnabled(bool(self.backend and connected and not self.job))
         self.folder_id = ""
         self.last_export.setText("Last successful export · None recorded")
-        self.destination.setText("Destination · Private My Drive / CyrNava Exports")
+        self.destination.setText("Destination · Private My Drive / " + ROOT_NAME)
         self.recover_button.hide()
         if self.backend and c.grant and not self.job:
             try:
@@ -318,13 +318,24 @@ class DriveDialog(QDialog):
             plan.describe()
             + "\n\nAccount: "
             + self.connection.identity
-            + "\nDestination: My Drive / CyrNava Exports\n\n"
-            "Create missing files in this private destination? Existing files will "
-            "be preserved. Changed copies will be reported for review.",
+            + "\nDestination: My Drive / "
+            + ROOT_NAME
+            + "\n\nCreate new files and verify existing copies?"
+            + (
+                " Saved revisions marked for update "
+                "will replace the same Markdown files. "
+                "Detected remote edits are blocked. "
+                "Avoid editing in Drive during export. "
+                "A simultaneous edit could be overwritten."
+                if plan.updates
+                else ""
+            ),
         ):
             self.export_job(
                 "run",
-                lambda e, j: e.run(plan, j.cancel, j.progress.emit),
+                lambda e, j: e.run(
+                    plan, j.cancel, j.progress.emit, confirm_updates=True
+                ),
                 "Checking destination…",
             )
 

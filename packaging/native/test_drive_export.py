@@ -52,7 +52,7 @@ class MockDrive:
     def exchange(self, url, cancel, *, bearer, method, body, headers, timeout):
         assert bearer == self.access
         assert "X-CyrNava-Session" not in headers and timeout <= 30000
-        assert method in ("GET", "POST", "PUT") and not cancel.is_set()
+        assert method in ("GET", "POST", "PUT", "PATCH") and not cancel.is_set()
         endpoint = urlsplit(url)
         assert endpoint.netloc == "www.googleapis.com"
         self.calls.append((method, endpoint.path))
@@ -105,6 +105,23 @@ class MockDrive:
             _, metadata, part, _ = body.split(boundary)
             meta = json.loads(metadata.split(b"\r\n\r\n", 1)[1])
             payload = part.split(b"\r\n\r\n", 1)[1][:-2]
+        if method == "PATCH":
+            assert endpoint.path.startswith("/upload/drive/v3/files/")
+            key = endpoint.path.split("/")[-1]
+            assert set(meta) == {"appProperties"} and payload is not None
+            entry = self.files[key]
+            assert entry["mimeType"] == "text/markdown"
+            assert meta["appProperties"]["cyrKey"] == entry["appProperties"]["cyrKey"]
+            assert meta["appProperties"]["cyrSet"] == entry["appProperties"]["cyrSet"]
+            entry.update(
+                meta,
+                sha256Checksum=hashlib.sha256(payload).hexdigest(),
+                version=str(int(entry["version"]) + 1),
+            )
+            self.bodies[key] = payload
+            if self.on_commit:
+                self.on_commit(entry, cancel)
+            return self.reply(200, dict(id=key))
         key = meta["id"]
         if key in self.files:
             return self.reply(409)
@@ -221,12 +238,326 @@ class ExportTests(unittest.TestCase):
     def export(self, scope="workspace", identifier=None, plan=None):
         export = self.exporter()
         preview = plan or export.preview(scope, identifier, self.cancel)
-        return export.run(preview, self.cancel, lambda message: None)
+        return export.run(
+            preview, self.cancel, lambda message: None, confirm_updates=True
+        )
 
     def state(self):
         state = self.exporter().state
         state.read()
         return state
+
+    def change(self):
+        self.export("note", self.other["id"])
+        self.remote.calls.clear()
+        self.other.update(
+            revision=2,
+            document_json=[
+                dict(
+                    type="paragraph",
+                    content=[dict(type="text", text="Updated locally", styles={})],
+                )
+            ],
+        )
+        return "note:" + self.other["id"]
+
+    def test_update_confirm_same_id_and_repeat(self):
+        ref = self.change()
+        old = deepcopy(self.remote.item(ref))
+        plan = self.exporter().preview("note", self.other["id"], self.cancel)
+        self.assertIn("1 to update", plan.describe())
+        with self.assertRaisesRegex(DriveError, "Confirm"):
+            self.exporter().run(plan, self.cancel, lambda _: None)
+        self.assertFalse(self.remote.calls)
+        self.assertIn("1 updated", self.export(plan=plan))
+        item = self.remote.item(ref)
+        for field in (
+            "id",
+            "name",
+            "parents",
+            "mimeType",
+            "ownedByMe",
+            "shared",
+            "webViewLink",
+        ):
+            self.assertEqual(old[field], item[field])
+        self.assertIn(b"Updated locally", self.remote.bodies[item["id"]])
+        self.assertEqual(item["appProperties"]["cyrRevision"], "2")
+        self.assertNotIn("update", self.state().objects[ref])
+        self.assertIn("1 unchanged", self.export("note", self.other["id"]))
+        self.assertEqual([m for m, _ in self.remote.calls if m != "GET"], ["PATCH"])
+
+    def test_update_dialog_decline(self):
+        self.change()
+        d = self.dialog()
+        d.scopes["note"].click()
+        self.wait(d)
+        d.items.setCurrentIndex(d.items.findData(self.other["id"]))
+        d.preview_button.click()
+        self.wait(d)
+        with patch.object(d, "ask", return_value=False) as prompt:
+            d.run_button.click()
+            self.wait(d)
+        self.assertIn("1 to update", prompt.call_args.args[1])
+        self.assertIn("simultaneous edit", prompt.call_args.args[1])
+        self.assertFalse(self.remote.calls)
+
+    def test_last_preflight_blocks_changed_object(self):
+        ref = self.change()
+        original = client.Drive.update_markdown
+        target = self.remote.item(ref)
+        previous = deepcopy(target)
+        for field, value in (
+            ("shared", True),
+            ("ownedByMe", False),
+            ("parents", ["moved"]),
+            ("sha256Checksum", "b" * 64),
+            ("name", "remote"),
+            ("trashed", True),
+            ("appProperties", {}),
+            ("mimeType", "text/plain"),
+        ):
+
+            def change(drive, *args):
+                target[field] = value
+                return original(drive, *args)
+
+            with (
+                self.subTest(field=field),
+                patch.object(client.Drive, "update_markdown", change),
+                self.assertRaises(client.Conflict),
+            ):
+                self.export("note", self.other["id"])
+            self.assertEqual(target[field], value)
+            target.update(previous)
+        self.assertTrue(all(m == "GET" for m, _ in self.remote.calls))
+        self.assertNotIn("update", self.state().objects[ref])
+
+    def test_update_before_acceptance_retry_and_third_checksum(self):
+        ref = self.change()
+        old = deepcopy(self.remote.item(ref))
+        calls = []
+
+        def interrupt(url, cancel, **kwargs):
+            if kwargs["method"] == "PATCH":
+                record = self.state().objects[ref]
+                self.assertEqual(record["sha256"], record["update"]["previous"])
+                self.assertNotEqual(record["sha256"], record["update"]["sha256"])
+                calls.append(url)
+                return self.remote.reply(503)
+            return self.remote.exchange(url, cancel, **kwargs)
+
+        with (
+            patch.object(client, "exchange", interrupt),
+            self.assertRaisesRegex(DriveError, "pending"),
+        ):
+            self.export("note", self.other["id"])
+        self.assertEqual(len(calls), 1)
+        item = self.remote.item(ref)
+        self.assertEqual(item, old)
+        item["sha256Checksum"] = "b" * 64
+        with self.assertRaisesRegex(client.Conflict, "1 conflicts"):
+            self.export("note", self.other["id"])
+        self.assertIn("update", self.state().objects[ref])
+        item.update(old)
+        item["shared"] = True
+        with self.assertRaisesRegex(client.Conflict, "privacy"):
+            self.export("note", self.other["id"])
+        item.update(old)
+        self.assertIn("1 updated", self.export("note", self.other["id"]))
+        self.assertEqual(sum(m == "PATCH" for m, _ in self.remote.calls), 1)
+
+    def test_lost_update_response_reconciled_without_write(self):
+        ref = self.change()
+
+        def lose(url, cancel, **kwargs):
+            result = self.remote.exchange(url, cancel, **kwargs)
+            if kwargs["method"] == "PATCH":
+                raise DriveError(client.OFFLINE)
+            return result
+
+        with (
+            patch.object(client, "exchange", lose),
+            self.assertRaisesRegex(DriveError, "pending"),
+        ):
+            self.export("note", self.other["id"])
+        state = self.state()
+        self.assertEqual(state.objects[ref]["revision"], 1)
+        self.assertIn("update", state.objects[ref])
+        self.assertIn(ref, state.pending)
+        self.remote.calls.clear()
+        self.assertIn("1 updated", self.export("note", self.other["id"]))
+        self.assertTrue(all(m == "GET" for m, _ in self.remote.calls))
+        self.assertEqual(self.state().objects[ref]["revision"], 2)
+        self.assertFalse(self.state().pending)
+
+    def test_cancel_after_update_and_newer_local_revision(self):
+        ref = self.change()
+        self.remote.on_commit = lambda entry, cancel: cancel.set()
+        with self.assertRaisesRegex(DriveError, "cancelled"):
+            self.export("note", self.other["id"])
+        self.cancel.clear()
+        self.remote.on_commit = None
+        self.other["revision"] = 3
+        self.remote.calls.clear()
+        with self.assertRaisesRegex(client.Conflict, "pending"):
+            self.export("note", self.other["id"])
+        self.assertEqual(self.state().objects[ref]["revision"], 2)
+        self.assertTrue(all(m == "GET" for m, _ in self.remote.calls))
+        self.assertIn("1 updated", self.export("note", self.other["id"]))
+
+    def test_update_postflight_mismatch_and_missing_checksum(self):
+        ref = self.change()
+
+        def alter(entry, cancel):
+            entry.pop("sha256Checksum")
+
+        self.remote.on_commit = alter
+        with self.assertRaisesRegex(client.Conflict, "pending"):
+            self.export("note", self.other["id"])
+        record = self.state().objects[ref]
+        self.assertEqual(record["revision"], 1)
+        item = self.remote.item(ref)
+        self.remote.calls.clear()
+        item["sha256Checksum"] = record["update"]["sha256"]
+        for field, value in (
+            ("ownedByMe", False),
+            ("parents", ["elsewhere"]),
+            ("shared", True),
+            ("appProperties", {}),
+            ("sha256Checksum", "c" * 64),
+        ):
+            old = item[field]
+            item[field] = value
+            with self.subTest(field=field), self.assertRaises(client.Conflict):
+                self.export("note", self.other["id"])
+            item[field] = old
+            self.assertEqual(self.state().objects[ref]["revision"], 1)
+        self.assertTrue(all(m == "GET" for m, _ in self.remote.calls))
+
+    def test_update_pin_interruption(self):
+        ref = self.change()
+        pin = self.state().pin
+        original = engine.atomic
+
+        def fail(path, value):
+            if path == pin:
+                raise OSError
+            original(path, value)
+
+        with patch.object(engine, "atomic", fail), self.assertRaises(OSError):
+            self.export("note", self.other["id"])
+        self.remote.calls.clear()
+        self.assertEqual(self.state().objects[ref]["revision"], 2)
+        self.assertIn("1 unchanged", self.export("note", self.other["id"]))
+        self.assertTrue(all(m == "GET" for m, _ in self.remote.calls))
+
+    def test_screenshot_add_remove_preserves_existing(self):
+        self.export("note", self.note["id"])
+        ref = "note:" + self.note["id"]
+        old = deepcopy(self.remote.item("asset:" + self.asset))
+        note_id = self.remote.item(ref)["id"]
+        second = str(uuid4())
+        image = deepcopy(self.note["document_json"][0])
+        image["props"]["url"] = "/api/assets/" + second
+        self.note["document_json"].append(image)
+        self.note["revision"] += 1
+
+        def images(path, cancel):
+            if path.startswith("assets/" + second):
+                return "image/png", self.pixels + b"extra"
+            return self.read(path, cancel)
+
+        with patch.object(client.SavedWorkspace, "read", side_effect=images):
+            self.assertIn("1 updated", self.export("note", self.note["id"]))
+            added = deepcopy(self.remote.item("asset:" + second))
+            for obj in (old, added):
+                self.assertIn(obj["webViewLink"].encode(), self.remote.bodies[note_id])
+            self.note["document_json"].pop()
+            self.note["revision"] += 1
+            self.assertIn("1 updated", self.export("note", self.note["id"]))
+            self.assertEqual(self.remote.item("asset:" + second), added)
+            self.assertEqual(self.remote.item("asset:" + self.asset), old)
+            self.assertNotIn(added["webViewLink"].encode(), self.remote.bodies[note_id])
+            self.assertIn(old["webViewLink"].encode(), self.remote.bodies[note_id])
+
+    def test_rename_and_move_reported(self):
+        self.export()
+        self.remote.calls.clear()
+        for field, value in (("title", "New name"), ("folder_id", self.top)):
+            old = self.other[field]
+            self.other.update(revision=2)
+            self.other[field] = value
+            with self.assertRaisesRegex(client.Conflict, "Rename or move"):
+                self.export("note", self.other["id"])
+            self.other[field] = old
+        self.folders[0]["name"] = "Renamed"
+        with self.assertRaisesRegex(client.Conflict, "Rename or move"):
+            self.export("note", self.note["id"])
+        self.assertTrue(all(m == "GET" for m, _ in self.remote.calls))
+
+    def test_ambiguous_gui_retry_is_preview_only(self):
+        ref = self.change()
+        d = self.dialog()
+        d.scopes["note"].click()
+        self.wait(d)
+        d.items.setCurrentIndex(d.items.findData(self.other["id"]))
+        d.preview_button.click()
+        self.wait(d)
+        calls = []
+
+        def no_reply(url, cancel, **kwargs):
+            if kwargs["method"] == "PATCH":
+                calls.append(url)
+                return self.remote.reply(429)
+            return self.remote.exchange(url, cancel, **kwargs)
+
+        with (
+            patch.object(client, "exchange", no_reply),
+            patch.object(d, "ask", return_value=True),
+        ):
+            d.run_button.click()
+            self.wait(d)
+            self.assertIsNone(d.plan)
+            self.assertFalse(d.run_button.isEnabled())
+            self.assertTrue(d.retry_button.isEnabled())
+            d.retry_button.click()
+            self.wait(d)
+            self.assertIn("interrupted", d.preview_text.text())
+        with patch.object(d, "ask", return_value=False):
+            d.run_button.click()
+            self.wait(d)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(self.state().objects[ref]["revision"], 1)
+
+    def test_local_edit_during_update_remains_pending(self):
+        ref = self.change()
+        self.remote.on_commit = lambda item, cancel: self.other.update(revision=3)
+        with self.assertRaisesRegex(client.Conflict, "changed"):
+            self.export("note", self.other["id"])
+        self.assertIn(ref, self.state().pending)
+        self.assertEqual(self.state().objects[ref]["revision"], 2)
+        self.assertEqual(sum(m == "PATCH" for m, _ in self.remote.calls), 1)
+
+    def test_identity_changed_before_update_cancels(self):
+        self.change()
+        plan = self.exporter().preview("note", self.other["id"], self.cancel)
+        self.c.grant = digest("other")
+        with self.assertRaisesRegex(DriveError, "Account"):
+            self.export(plan=plan)
+        self.assertFalse(self.remote.calls)
+
+    def test_postflight_ancestor_change_never_confirms(self):
+        ref = self.change()
+
+        def moved(entry, cancel):
+            self.remote.item(engine.ROOT)["shared"] = True
+
+        self.remote.on_commit = moved
+        with self.assertRaisesRegex(client.Conflict, "privacy"):
+            self.export("note", self.other["id"])
+        self.assertIn("update", self.state().objects[ref])
+        self.assertEqual(self.state().objects[ref]["revision"], 1)
 
     def test_workspace_hierarchy_markdown_repeat_and_state(self):
         self.assertIn("2 new", self.export())
@@ -853,8 +1184,8 @@ class ExportTests(unittest.TestCase):
             self.assertIn("complete", d.export_status.text())
             self.other["revision"] = 3
             attempt()
-            self.assertIn("Local update pending", d.export_status.text())
-            capture("local-pending")
+            self.assertIn("1 updated", d.export_status.text())
+            capture("updated")
             self.remote.files[reserved].update(version="10", name="Renamed remotely")
             attempt()
             self.assertIn("Remote change", d.export_status.text())

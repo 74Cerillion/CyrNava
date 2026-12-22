@@ -169,8 +169,12 @@ def exchange(
         reply = manager.post(req, body)
     elif method == "PUT":
         reply = manager.put(req, body)
-    else:
+    elif method == "PATCH":
+        reply = manager.sendCustomRequest(req, b"PATCH", body)
+    elif method == "GET":
         reply = manager.get(req)
+    else:
+        raise DriveError("Unsupported request method.")
     loop = QEventLoop()
     timer = QTimer()
     timer.setSingleShot(True)
