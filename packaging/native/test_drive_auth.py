@@ -133,7 +133,6 @@ class DriveTests(unittest.TestCase):
                 TOKEN=self.url + "/token",
                 ABOUT=self.url + "/about",
                 REVOKE=self.url + "/revoke",
-                DEFAULT_CLIENT=self.root / "default",
             )
         )
         # Imported client endpoints must stay Google's, even with a mock transport.
@@ -462,6 +461,7 @@ class DriveTests(unittest.TestCase):
         self.assertFalse(dialog.exports.isEnabled())
         self.assertEqual(dialog.status.text(), "Disconnected")
         self.assertFalse(self.server.calls)
+        self.assertFalse(dialog.connect_button.isEnabled())
         screenshot("disconnected")
         dialog.advanced.click()
         with patch.object(
@@ -574,12 +574,13 @@ class DriveTests(unittest.TestCase):
         for value in (ACCESS, REFRESH, CODE, APP["client_secret"], ERROR):
             self.assertNotIn(value, (profile.root / "backend.log").read_text())
 
-    def test_changed_default_registration_requires_reconnect(self):
-        self.connection.configure(None)
-        auth.DEFAULT_CLIENT.write_text(CLIENT)
+    def test_changed_imported_registration_requires_reconnect(self):
         self.connect()
-        auth.DEFAULT_CLIENT.write_text(CLIENT.replace("testonly", "changed"))
-        with self.assertRaisesRegex(auth.DriveError, "changed"):
+        changed = auth.parse_client(CLIENT.replace("testonly", "changed"))
+        with (
+            patch.object(self.connection, "client", return_value=changed),
+            self.assertRaisesRegex(auth.DriveError, "changed"),
+        ):
             self.connection.refresh(self.cancel)
         self.assertFalse(self.connection.access)
         self.assertEqual(len(self.server.calls), 2)

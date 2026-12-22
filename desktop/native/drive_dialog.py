@@ -127,7 +127,7 @@ class DriveDialog(QDialog):
         )
         row = QHBoxLayout()
         self.import_button = button("Import desktop client JSON…", self.choose_client)
-        self.reset_button = button("Reset to default", self.reset)
+        self.reset_button = button("Reset OAuth configuration", self.reset)
         row.addWidget(self.import_button)
         row.addWidget(self.reset_button)
         panel.addLayout(row)
@@ -405,7 +405,7 @@ class DriveDialog(QDialog):
         if not message:
             if saved:
                 message = "Check the saved account to resume access."
-            elif c.custom or c.has_default():
+            elif c.custom:
                 message = "Sign in through your browser to use Drive with CyrNava."
             else:
                 message = "Import a Desktop client in Advanced Configuration to begin."
@@ -413,7 +413,7 @@ class DriveDialog(QDialog):
         self.connect_button.setText(
             "Check connection" if saved else "Connect Google Drive"
         )
-        self.connect_button.setEnabled(not busy)
+        self.connect_button.setEnabled(bool(c.custom) and not busy)
         self.switch_button.setEnabled(saved and not busy)
         self.forget_button.setVisible(saved and not connected and not busy)
         self.disconnect_button.setEnabled(saved and not self.pending_disconnect)
@@ -422,10 +422,8 @@ class DriveDialog(QDialog):
         self.reset_button.setEnabled(bool(c.custom) and not saved and not busy)
         if c.custom:
             info = "Imported client ending in …" + c.mask
-        elif c.has_default():
-            info = "Maintainer default"
         else:
-            info = "No default client installed"
+            info = "No OAuth client imported"
         self.registration.setText(info)
         self.export_controls(connected)
         if not busy:
@@ -546,7 +544,7 @@ class DriveDialog(QDialog):
             QMessageBox.question(
                 self,
                 "Reset OAuth application",
-                "Remove the imported client and restore the maintainer default?",
+                "Remove the imported client? Import a client to connect again.",
                 defaultButton=QMessageBox.StandardButton.No,
             )
             == QMessageBox.StandardButton.Yes

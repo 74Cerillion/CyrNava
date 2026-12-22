@@ -1326,6 +1326,7 @@ def launch(release, *, check_only=False):
                 ("XDG_DATA_HOME", "data"),
                 ("XDG_CONFIG_HOME", "config"),
                 ("XDG_CACHE_HOME", "cache"),
+                ("XDG_STATE_HOME", "state"),
             ):
                 path = private_directory(release.parent.parent / "client" / suffix)
                 os.environ[key] = str(path)

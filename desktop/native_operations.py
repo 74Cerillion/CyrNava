@@ -132,13 +132,46 @@ def verified(engine, root, active):
     return release, receipt, manifest
 
 
-def compatible(engine, old, new):
-    """Initial support boundary: unchanged schema/Qt/profile/application contract.
+# Reviewed source contract and shipped application inventory for each side.
+# Never regenerate these from a supplied installation or update archive.
+FF027_PAIR = (
+    (
+        "0.1.0",
+        "3d0d569b1836d7bc8c1327166bc06e910ebd55297b03970e76e0e5f7a395b78e",
+        "629a520d4d0b78b7304a1c5ca07584ea894e6d3ce4ef48d761df37116cc46290",
+    ),
+    (
+        "0.1.1",
+        "f1a437cafa3f74b88a7c356a11abaa29522283c5a1e933a882c653b054acb8de",
+        "0140a51f700a6b65ad41f3a08be9f477b31e3a90b2b135faad619840ebaf6f14",
+    ),
+)
+IDENTITY = "application/desktop/native/build_identity.py"
 
-    The N3 launcher/maintenance engine may change. Backend/storage/frontend bytes
-    remain exactly the accepted ones. Schema evolution needs its own reviewed
-    migration policy; it cannot be enabled by a claimed version string.
-    """
+
+def source_binding(manifest):
+    def pin(value):
+        data = json.dumps(value, sort_keys=True, separators=(",", ":")).encode()
+        return hashlib.sha256(data).hexdigest()
+
+    # build_identity is generated differently for candidate and stable.
+    # Compare it byte-for-byte below. Frontend source is in source_contract.
+    application = {
+        name: info
+        for name, info in manifest["files"].items()
+        if name.startswith("application/")
+        and name != IDENTITY
+        and not name.startswith("application/frontend/dist/")
+    }
+    return (
+        manifest.get("version"),
+        pin(manifest.get("source_contract")),
+        pin(application),
+    )
+
+
+def compatible(engine, old, new):
+    """Allow identical consumers or the exact reviewed schema-5 source pair."""
     engine.require(
         new.get("maintenance") == CONTRACT, "Unsupported maintenance contract"
     )
@@ -155,10 +188,18 @@ def compatible(engine, old, new):
         source_mode == (new.get("installation_mode") == "source-online"),
         "Installation trust-mode transition requires separate review",
     )
+    reviewed = False
     if source_mode:
+        if old.get("source_contract") != new.get("source_contract"):
+            engine.require(
+                old.get("maintenance") == CONTRACT
+                and IDENTITY in old["files"]
+                and (source_binding(old), source_binding(new)) == FF027_PAIR,
+                "Unreviewed source inputs for this update",
+            )
+            reviewed = True
         engine.require(
             old.get("source_contract", {}).get("format") == 1
-            and old.get("source_contract") == new.get("source_contract")
             and all(
                 engine.hash_string(old["source_contract"].get(k + "_sha256"))
                 for k in ("application", "frontend", "runtime", "bootstrap")
@@ -166,6 +207,9 @@ def compatible(engine, old, new):
             "Source update changed application, frontend, runtime or bootstrap inputs",
         )
     for name, info in old["files"].items():
+        if reviewed and name.startswith("application/") and name != IDENTITY:
+            # Both complete inventories are already pinned above.
+            continue
         if source_mode and name.startswith("application/frontend/dist/"):
             # Only locally generated output may vary. Reviewed source/lock inputs
             # must match above; backend/storage/bootstrap equality stays strict.
@@ -761,7 +805,12 @@ def rollback(engine, root, *, disposable=False):
             isinstance(previous, dict), "No verified prior release selection"
         )
         _, _, old_manifest = verified(engine, root, previous)
-        if manifest.get("maintenance") == CONTRACT:
+        # A second explicit rollback may select the retained newer binary.
+        if manifest.get("installation_mode") == "source-online" and version_key(
+            manifest["version"]
+        ) < version_key(old_manifest["version"]):
+            compatible(engine, manifest, old_manifest)
+        elif manifest.get("maintenance") == CONTRACT:
             compatible(engine, old_manifest, manifest)
         else:
             compatible(engine, manifest, old_manifest)

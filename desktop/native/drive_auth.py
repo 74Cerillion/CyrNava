@@ -11,7 +11,6 @@ import stat
 import subprocess
 import tempfile
 import time
-from pathlib import Path
 from urllib.parse import parse_qs, urlencode, urlsplit
 
 from PySide6.QtCore import QEventLoop, QTimer, QUrl
@@ -24,7 +23,6 @@ AUTHORIZE = "https://accounts.google.com/o/oauth2/v2/auth"
 TOKEN = "https://oauth2.googleapis.com/token"
 REVOKE = "https://oauth2.googleapis.com/revoke"
 ABOUT = "https://www.googleapis.com/drive/v3/about?fields=user(permissionId,emailAddress,displayName)"
-DEFAULT_CLIENT = Path("/etc/cyrnava") / APP_ID / "google-desktop.json"
 INVALID = (
     "Choose an unmodified Google Desktop app client JSON, not a token or web client."
 )
@@ -421,18 +419,13 @@ class Connection:
             return "Client imported. Connect Google Drive to continue."
         return "Imported client removed."
 
-    def has_default(self):
-        return DEFAULT_CLIENT.is_file()
-
     def client(self):
         if self.custom:
             client = parse_client(self.keyring.run("lookup", "client:" + self.custom))
             if digest(client) != self.custom:
                 raise DriveError(INVALID)
             return client
-        if not self.has_default():
-            raise DriveError("Import a Desktop client in Advanced Configuration first.")
-        return parse_client(read_client(DEFAULT_CLIENT))
+        raise DriveError("Import a Desktop client in Advanced Configuration first.")
 
     def stored(self):
         record = json.loads(self.keyring.run("lookup", "grant:" + self.grant))

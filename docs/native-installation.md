@@ -188,11 +188,46 @@ The updater prepares the new source, frontend and pinned environment separately,
 then uses the accepted N3 stopped-client audit/checkpoint/journal/activation engine.
 It refuses active locks, changed installed code/providers, incompatible schema or
 consumer inputs, trust-mode transitions, changed same-version updates and
-insufficient space. The current source-update boundary keeps application,
-frontend, dependency and bootstrap source contracts identical; arbitrary new
-application/schema/Qt versions require reviewed compatibility support.
-Different locally generated frontend output bytes are accepted only within that
-unchanged input contract. No automatic update service is installed.
+insufficient space. In addition to identical consumers, the updater recognizes
+only the reviewed 0.1.0 to 0.1.1 FF-027 source transition. Both source contracts
+and packaged application inventories are pinned. Generated build identity must
+match. Frontend output can differ only with identical source inputs. Schema 5,
+the local storage contract, Qt, dependencies and bootstrap stay unchanged.
+The inventory detects drift. Authenticate the reviewed source independently.
+
+Before upgrading, close all windows, let saves finish and verify a separate,
+private stopped copy of the entire native profile and any Drive state directory.
+Keep the installation, previous release and checkpoints in place. Record the
+active workspace and origin. A portable notes backup omits Qt preferences and
+drafts. If access, checkpoint validation or space checks fail, stop. Do not
+reinstall, initialize an empty workspace or replace a database.
+
+After upgrading, verify the active workspace, folders, notes, images, settings
+and drafts before editing. Preserve the prior release. For a reviewed compatible
+binary rollback close the client, back up current data again, then run
+`bash ./install_cyrnava.sh rollback --root ABSOLUTE-ROOT` from the reviewed
+newer source. This switches the selected binary and retains current profile data.
+Recovery of an interrupted transaction and rollback of a completed update are
+separate operations. Never discard a retained release or journal to force a retry.
+
+#### Optional Google Drive publication
+
+Local editing and saving work offline. Choose **Google Drive… → Advanced
+Configuration → Import desktop client JSON…** and select a Google Desktop
+client. The optional connection requires Ubuntu's Secret Service and
+`libsecret-tools`. Keep the registration private. Only the account owner should
+connect in the system browser. CyrNava requests `drive.file` and stores the
+registration and refresh grant in the keyring. Disconnect before changing clients.
+
+Choose a saved note, folder or workspace, preview and explicitly confirm.
+Only confirmed publication sends data. The SQLite workspace remains authoritative.
+Same-path Markdown updates keep the file ID. A concurrent edit after verification
+can still be overwritten. Use a single writer. Detected edits, renames and moves
+remain pending. Deleted local items and unreferenced screenshots remain in Drive.
+After an interruption, preview again to reconcile. Preserve the profile's
+`drive-pairs` alongside the matching XDG state manifest. Never clear mappings
+to force publication. Neither the profile copy nor the checkpoint backs up
+Secret Service credentials.
 
 An offline signed-archive installation is not silently switched to source trust.
 Use its retained installer or a separately reviewed transition. Same-version

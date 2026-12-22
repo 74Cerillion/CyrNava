@@ -267,6 +267,51 @@ class SourceEngineTests(unittest.TestCase):
             with self.subTest(edit=edit), self.assertRaises(ValueError):
                 engine.source_online_requirements(release)
 
+    def test_ff027_review_binds_both_inventories_and_contracts(self):
+        old = copy.deepcopy(self.manifest)
+        old["files"][operations.IDENTITY] = self.info(b"candidate")
+        old["version"] = "0.1.0"
+        new = copy.deepcopy(old)
+        new["version"] = "0.1.1"
+        new["source_contract"]["application_sha256"] = sha(b"drive")
+        new["files"]["application/desktop/native/drive_export.py"] = self.info(b"drive")
+        with self.assertRaises(ValueError):
+            operations.compatible(engine, old, new)
+        pair = (operations.source_binding(old), operations.source_binding(new))
+        with patch.object(operations, "FF027_PAIR", pair):
+            operations.compatible(engine, old, new)
+            with self.assertRaises(ValueError):
+                operations.compatible(engine, new, old)
+            for side in (0, 1):
+                for field in (
+                    "version",
+                    "maintenance",
+                    "source_contract",
+                    "extra",
+                    operations.IDENTITY,
+                    "application/backend/app/storage.py",
+                    "requirements.lock",
+                    "cyrnava-native",
+                ):
+                    manifests = copy.deepcopy([old, new])
+                    changed = manifests[side]
+                    if field == "version":
+                        changed[field] = "0.1.2"
+                    elif field == "maintenance":
+                        changed[field] = dict(operations.CONTRACT, schema=6)
+                    elif field == "source_contract":
+                        changed[field]["frontend_sha256"] = sha(b"drift")
+                    else:
+                        name = (
+                            "application/unreviewed.py" if field == "extra" else field
+                        )
+                        changed["files"][name] = self.info(b"drift")
+                    with (
+                        self.subTest(side=side, field=field),
+                        self.assertRaises(ValueError),
+                    ):
+                        operations.compatible(engine, *manifests)
+
     def test_source_frontend_output_can_vary_only_with_identical_inputs(self):
         old = copy.deepcopy(self.manifest)
         new = copy.deepcopy(old)
