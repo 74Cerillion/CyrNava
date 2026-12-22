@@ -319,6 +319,50 @@ def valid_version(value):
     )
 
 
+def viewer_matches(link, identifier, *, markdown):
+    """Accept only direct Google viewer/editor routes to this exact file."""
+    if not isinstance(link, str) or len(link) > 2048:
+        return False
+    route, separator, query = link.partition("?")
+    params = {}
+    if separator:
+        for pair in query.split("&"):
+            key, _, value = pair.partition("=")
+            if key in params or not value:
+                return False
+            params[key] = value
+    if route == "https://drive.google.com/open":
+        if params.pop("id", None) != identifier:
+            return False
+    else:
+        target = re.escape(identifier)
+        drive = rf"https://drive\.google\.com/file/(?:u/[0-9]+/)?d/{target}/(?:view|preview)/?"
+        docs = rf"https://docs\.google\.com/document/(?:u/[0-9]+/)?d/{target}/(?:edit|view|preview)/?"
+        if not (re.fullmatch(drive, route) or (markdown and re.fullmatch(docs, route))):
+            return False
+    # Never forward the provider's query, account selectors or editor options.
+    return all(
+        re.fullmatch(
+            r"usp=[A-Za-z0-9_-]{1,40}|(?:authuser|ouid|pli)=[0-9]{1,32}"
+            r"|(?:rtpof|sd)=(?:true|false)|tab=t\.[A-Za-z0-9_-]{1,64}",
+            f"{key}={value}",
+        )
+        for key, value in params.items()
+    )
+
+
+def published_view(record, observed=None):
+    """Keep the rendered URL stable across metadata changes and old manifests."""
+    base = "https://drive.google.com/file/d/" + record["id"] + "/view"
+    # These are the only three spellings the earlier exporter could publish.
+    choices = (base, base + "?usp=drivesdk", base + "?usp=drive_link")
+    if "view_hash" not in record:
+        # For a pre-pin export, retain its original spelling when available.
+        preferred = observed if record["version"] and observed in choices else base
+        record["view_hash"] = digest(preferred)
+    return next((url for url in choices if digest(url) == record["view_hash"]), None)
+
+
 def verify(item, partition, key, record, operation="verification"):
     """Report a version advance only after identity and content checks pass."""
     label = f"{object_type(key)} · {operation}"
@@ -400,21 +444,13 @@ def verify(item, partition, key, record, operation="verification"):
     ):
         mismatch("version")
     if not folder:
-        # Bind the exact viewer URL to the verified object, including across
-        # restart. Older manifests acquire the digest on their first valid GET.
         link = item.get("webViewLink")
         if not link:
             raise Pending(f"{label} · webViewLink unavailable. Retry verification.")
-        if not isinstance(link, str) or not re.fullmatch(
-            r"https://drive\.google\.com/file/d/"
-            + re.escape(record["id"])
-            + r"/view(?:\?usp=(?:drivesdk|drive_link))?",
-            link,
-        ):
+        if not viewer_matches(link, record["id"], markdown=kind == "note"):
             mismatch("webViewLink")
-        link_hash = digest(link)
-        if record.setdefault("view_hash", link_hash) != link_hash:
-            mismatch("webViewLink")
+        if not published_view(record, link):
+            mismatch("webViewLink pin")
     return prior != "" and version != prior
 
 
@@ -993,10 +1029,11 @@ class Export:
                 ):
                     raise Conflict(CHANGED)
                 name = screenshot_path(key, asset, mime).split("/")[-1]
-                item, _ = self.ensure(
-                    "asset:" + asset, name, bucket["id"], mime, body, guard=current
+                asset_key = "asset:" + asset
+                self.ensure(asset_key, name, bucket["id"], mime, body, guard=current)
+                images[asset] = Screenshot(
+                    key, mime, published_view(self.state.objects[asset_key])
                 )
-                images[asset] = Screenshot(key, mime, item["webViewLink"])
         markdown = render_note(note, names, images).encode()
 
         def before_markdown():

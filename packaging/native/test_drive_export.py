@@ -324,8 +324,18 @@ class ExportTests(unittest.TestCase):
             None,
             original.replace("https:", "http:"),
             original.replace(item["id"], "another-id"),
-            original + "?usp=drivesdk",
+            original + "?usp=drivesdk&usp=sharing",
+            original + "?id=another-id",
+            original + "?redirect=https://example.invalid",
             original + "#fragment",
+            original.replace("drive.google.com", "drive.google.com.evil.invalid"),
+            original.replace("drive.google.com", "user@drive.google.com"),
+            "https://docs.google.com/document/d/" + item["id"] + "X/edit",
+            "https://docs.google.com/document/d/"
+            + item["id"]
+            + "/edit?access_token=mock",
+            "https://drive.google.com/open?id=" + item["id"] + "&id=other",
+            "https://drive.google.com/open?id=other",
         ):
             item["webViewLink"] = link
             with (
@@ -341,7 +351,7 @@ class ExportTests(unittest.TestCase):
         original = self.remote.item(ref)["webViewLink"]
 
         def alter(entry, cancel):
-            entry["webViewLink"] = original + "?usp=drive_link"
+            entry["webViewLink"] = "https://docs.google.com/document/d/different/edit"
 
         self.remote.on_commit = alter
         with self.assertRaisesRegex(client.Conflict, "webViewLink"):
@@ -373,9 +383,110 @@ class ExportTests(unittest.TestCase):
         )
         self.assertNotIn("https://", state.path.read_text())
         item["webViewLink"] += "?usp=drivesdk"
+        self.assertIn("1 unchanged", self.export("note", self.note["id"]))
+        item["webViewLink"] = (
+            "https://docs.google.com/document/d/" + item["id"] + "/edit"
+        )
         with self.assertRaisesRegex(client.Conflict, "Screenshot.*webViewLink"):
             self.export("note", self.note["id"])
         self.assertTrue(all(m == "GET" for m, _ in self.remote.calls))
+
+    def test_docs_editor_create_and_equivalent_links_preserve_markdown(self):
+        def editor(meta, cancel):
+            item = self.remote.files[meta["id"]]
+            if meta["mimeType"] == "text/markdown":
+                item["webViewLink"] = (
+                    f"https://docs.google.com/document/d/{meta['id']}/edit?usp=drivesdk&ouid=123&rtpof=true&sd=true"
+                )
+            elif meta["mimeType"] == "image/png":
+                item["webViewLink"] += "?usp=drivesdk"
+
+        self.remote.on_commit = editor
+        key = self.note["id"]
+        self.assertIn("1 new", self.export("note", key))
+        note = self.remote.item("note:" + key)
+        image = self.remote.item("asset:" + self.asset)
+        original = self.remote.bodies.copy()
+        self.assertIn(
+            f"https://drive.google.com/file/d/{image['id']}/view)".encode(),
+            original[note["id"]],
+        )
+        self.assertNotIn(b"ouid=", original[note["id"]])
+        self.remote.calls.clear()
+        for template, asset in (
+            (
+                "https://docs.google.com/document/u/0/d/{}/edit?tab=t.0&usp=sharing",
+                "https://drive.google.com/file/d/{}/view?usp=drive_link",
+            ),
+            (
+                "https://drive.google.com/open?usp=drive_web&id={}",
+                "https://drive.google.com/file/u/1/d/{}/view?usp=sharing",
+            ),
+            (
+                "https://drive.google.com/file/d/{}/view",
+                "https://drive.google.com/open?id={}",
+            ),
+        ):
+            note["webViewLink"] = template.format(note["id"])
+            image["webViewLink"] = asset.format(image["id"])
+            self.assertIn("1 unchanged", self.export("note", key))
+        self.assertTrue(all(m == "GET" for m, _ in self.remote.calls))
+        self.assertEqual(self.remote.bodies, original)
+
+    def test_editor_link_after_interrupted_create_and_remote_edit(self):
+        key = self.other["id"]
+
+        def unverified(meta, cancel):
+            if meta["mimeType"] == "text/markdown":
+                self.remote.files[meta["id"]]["webViewLink"] = (
+                    "https://drive.google.com/file/d/other/view"
+                )
+
+        self.remote.on_commit = unverified
+        with self.assertRaisesRegex(client.Conflict, "post-create.*webViewLink"):
+            self.export("note", key)
+        item = self.remote.item("note:" + key)
+        self.assertFalse(self.state().last)
+        self.remote.calls.clear()
+        item["webViewLink"] = (
+            f"https://docs.google.com/document/d/{item['id']}/edit?usp=drivesdk"
+        )
+        old = item["sha256Checksum"]
+        item["sha256Checksum"] = "a" * 64
+        with self.assertRaisesRegex(client.Conflict, "resume.*sha256Checksum"):
+            self.export("note", key)
+        self.assertFalse(self.state().last)
+        self.assertEqual(item["sha256Checksum"], "a" * 64)
+        item["sha256Checksum"] = old
+        self.assertIn("1 unchanged", self.export("note", key))
+        self.assertTrue(all(m == "GET" for m, _ in self.remote.calls))
+        self.assertEqual(len(self.remote.bodies), 1)
+
+    def test_editor_link_equivalent_after_accepted_update(self):
+        ref = self.change()
+
+        def editor(entry, cancel):
+            entry["webViewLink"] = (
+                f"https://docs.google.com/document/d/{entry['id']}/edit?usp=drivesdk"
+            )
+
+        self.remote.on_commit = editor
+        self.assertIn("1 updated", self.export("note", self.other["id"]))
+        self.assertEqual([m for m, _ in self.remote.calls if m != "GET"], ["PATCH"])
+        self.assertNotIn("update", self.state().objects[ref])
+
+    def test_previous_pins_preserve_exact_screenshot_spelling(self):
+        record = dict(id="remote_1", version="2")
+        base = "https://drive.google.com/file/d/remote_1/view"
+        for suffix in ("?usp=drivesdk", "?usp=drive_link", ""):
+            record["view_hash"] = engine.digest(base + suffix)
+            self.assertEqual(
+                engine.published_view(record, base + "?usp=sharing"), base + suffix
+            )
+        record["view_hash"] = engine.digest(
+            "https://drive.google.com/file/d/other/view"
+        )
+        self.assertIsNone(engine.published_view(record, base))
 
     def test_update_dialog_decline(self):
         self.change()
