@@ -843,7 +843,7 @@ class Export:
         state.read()
         self.begin(cancel)
         self.ids = {r["id"]: key for key, r in state.objects.items()}
-        progress(self.lookup + "Checking private destination…")
+        progress("Checking private destination…")
         try:
             if not state.destination and self.drive.inventory(state.partition):
                 raise DriveError(DAMAGED)
@@ -960,5 +960,5 @@ class Export:
             details = "\n".join(dict.fromkeys(reason for _, reason in issues))
             raise Conflict(f"{result} · {len(issues)} pending\n{details}")
         if self.lookup:
-            result += " · " + self.lookup + "Placement verified via root alias."
+            result += " · Private destination verified in My Drive."
         return "Export complete · " + result

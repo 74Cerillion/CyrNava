@@ -310,8 +310,12 @@ class ExportTests(unittest.TestCase):
 
     def test_unreadable_root_confirm_alias_and_recover_after_visibility_change(self):
         self.remote.home = (404, {"error": {"message": "private-provider-detail"}})
-        result = self.export()
-        self.assertIn("404", result)
+        progress = []
+        export = self.exporter()
+        plan = export.preview("workspace", None, self.cancel)
+        result = export.run(plan, self.cancel, progress.append)
+        self.assertIn("Private destination verified in My Drive", result)
+        self.assertNotIn("404", result + "".join(progress))
         self.assertNotIn("private-provider-detail", result)
         before = deepcopy(self.remote.files)
         self.assertIn("2 unchanged", self.export())
