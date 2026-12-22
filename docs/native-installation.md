@@ -191,8 +191,10 @@ consumer inputs, trust-mode transitions, changed same-version updates and
 insufficient space. In addition to identical consumers, the updater recognizes
 only the reviewed 0.1.0 to 0.1.1 FF-027 source transition. Both source contracts
 and packaged application inventories are pinned. Generated build identity must
-match. Frontend output can differ only with identical source inputs. Schema 5,
-the local storage contract, Qt, dependencies and bootstrap stay unchanged.
+match. This pair includes a frontend version label change and its regression
+test. Only the application version in the npm lock changed. Other source pairs
+still require identical frontend inputs. Schema 5, the local storage contract,
+Qt, dependencies and bootstrap stay unchanged.
 The inventory detects drift. Authenticate the reviewed source independently.
 
 Before upgrading, close all windows, let saves finish and verify a separate,

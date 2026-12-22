@@ -86,6 +86,7 @@ async function searchResult(note: Note, query = 'matching') {
 describe('F-09 search navigation', () => {
   it('opens the canonical note, refreshes stale folder metadata and reveals/selects its ancestors', async () => {
     seed(original); render(<App />); await screen.findByLabelText('Note editor');
+    expect(screen.getByText('LOCAL WORKSPACE · v0.1.1')).toBeTruthy();
     const destination = { ...original, id: 'new-note', title: 'Remote result', folder_id: 'child', document_json: [{ type: 'codeBlock', content: [{ type: 'text', text: 'native code', styles: {} }] }] };
     // Simulate another tab adding a note/folders after the initial library read.
     tree.folders.push(makeFolder('parent', 'Root'), makeFolder('child', 'Nested', 'parent')); seed(destination);

@@ -47,8 +47,12 @@ def test_missing_build_fails_with_actionable_message(tmp_path):
 
 
 def test_release_versions_agree():
-    package = Path(__file__).resolve().parents[2] / "frontend/package.json"
-    assert json.loads(package.read_text())["version"] == __version__ == "0.1.0"
+    root = Path(__file__).resolve().parents[2]
+    package = json.loads((root / "frontend/package.json").read_text())
+    lock = json.loads((root / "frontend/package-lock.json").read_text())
+    native = json.loads((root / "packaging/native/source-release.json").read_text())
+    assert package["version"] == __version__ == native["release_version"] == "0.1.1"
+    assert lock["version"] == lock["packages"][""]["version"] == __version__
 
 
 def test_launcher_rejects_invalid_port_without_starting():

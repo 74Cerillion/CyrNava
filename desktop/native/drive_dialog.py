@@ -225,8 +225,9 @@ class DriveDialog(QDialog):
             try:
                 state = Manifest(self.profile, c.grant)
                 state.read()
-                if any(not record["version"] for record in state.objects.values()) and (
-                    self.export_status.text() == "No export in progress."
+                if self.export_status.text() == "No export in progress." and any(
+                    "update" in record or not record["version"]
+                    for record in state.objects.values()
                 ):
                     self.export_status.setText(
                         "Interrupted export. Preview the affected scope to resume."

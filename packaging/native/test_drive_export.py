@@ -742,6 +742,9 @@ class ExportTests(unittest.TestCase):
             d.retry_button.click()
             self.wait(d)
             self.assertIn("interrupted", d.preview_text.text())
+        reopened = self.dialog()
+        self.assertIn("Interrupted export", reopened.export_status.text())
+        self.assertFalse(reopened.run_button.isEnabled())
         with patch.object(d, "ask", return_value=False):
             d.run_button.click()
             self.wait(d)

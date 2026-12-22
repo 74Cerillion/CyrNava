@@ -37,7 +37,7 @@ LOCKED_INPUTS = {
         "24876b72281d5427fc9c5c41cdb19a918815e9547e74c5eb4d2c93ac22e4a576"
     ),
     "frontend/package-lock.json": (
-        "e042666c21379d991e8034f01cc7bfa8ee7fcd566ed41eaf820aba82d0ca7165"
+        "5c89e99202d7bb69464d3b85356761ee607f8de759cd06b7e78f4da157717fa5"
     ),
 }
 EXCLUDED = {

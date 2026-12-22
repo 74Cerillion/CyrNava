@@ -142,8 +142,8 @@ FF027_PAIR = (
     ),
     (
         "0.1.1",
-        "f1a437cafa3f74b88a7c356a11abaa29522283c5a1e933a882c653b054acb8de",
-        "0140a51f700a6b65ad41f3a08be9f477b31e3a90b2b135faad619840ebaf6f14",
+        "619b4eeddd3682b4c3a226a9a96ac73df1c89fddd35253990f6994c7fe1870fa",
+        "a1a262424e60c4ad7c1674e4bc2ced1c1d36a0eb4a6bd9515e9bc3cd9a42ac99",
     ),
 )
 IDENTITY = "application/desktop/native/build_identity.py"

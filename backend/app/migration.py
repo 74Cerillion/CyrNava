@@ -17,6 +17,7 @@ from functools import lru_cache
 from pathlib import Path
 from uuid import uuid4
 
+from app import __version__
 from app.backup import BackupError, digest, safe_path, validate_backup, validate_profile
 from app.database import Database
 from app.search import verify_index
@@ -284,7 +285,7 @@ def pack(source, destination, *, progress=lambda _: None):
                 raise BackupError("Snapshot verification failed.")
             manifest = {
                 "backup_format": FORMAT,
-                "application_version": "0.1.0",
+                "application_version": __version__,
                 "schema_version": summary["schema"],
                 "files": summary["files"],
                 "excluded": [
