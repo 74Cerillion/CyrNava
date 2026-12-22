@@ -83,8 +83,6 @@ class Preview:
     notes: dict
     images: dict
     title: str
-    # Only exact folder ID/version pairs from an explicitly approved review.
-    reviewed_folders: frozenset[tuple[str, str]] = frozenset()
 
     def describe(self):
         counts = [
@@ -267,11 +265,16 @@ def object_type(key):
     }.get(key.partition(":")[0], "Drive object")
 
 
-class FolderAdvance(Conflict):
-    """All tracked fields match apart from a higher server folder version."""
+def valid_version(value):
+    return (
+        isinstance(value, str)
+        and re.fullmatch(r"[1-9][0-9]{0,18}", value) is not None
+        and int(value) < 2**63
+    )
 
 
 def verify(item, partition, key, record, operation="verification"):
+    """Report a version advance only after identity and content checks pass."""
     label = f"{object_type(key)} · {operation}"
     if not item:
         raise Conflict(f"{label} · {MISSING}")
@@ -290,24 +293,33 @@ def verify(item, partition, key, record, operation="verification"):
     tags = item.get("appProperties")
     if not isinstance(tags, dict):
         mismatch("appProperties")
-    for field, expected in (
-        ("cyrKey", key),
-        ("cyrSet", partition),
-        ("cyrRevision", str(record["revision"])),
-        ("cyrHash", record["fingerprint"]),
-    ):
+    expected_tags = {
+        "cyrKey": key,
+        "cyrSet": partition,
+        "cyrRevision": str(record["revision"]),
+        "cyrHash": record["fingerprint"],
+    }
+    for field, expected in expected_tags.items():
         if tags.get(field) != expected:
             mismatch("appProperties." + field)
 
+    if tags.keys() != expected_tags.keys():
+        mismatch("appProperties")
     mime = item.get("mimeType")
     kind = key.partition(":")[0]
     folder = kind in ("root", "folder", "assets", "images")
     if (folder and mime != FOLDER) or (kind == "note" and mime != "text/markdown"):
         mismatch("mimeType")
     checksum = item.get("sha256Checksum", "")
+    if not folder and kind not in ("note", "asset"):
+        mismatch("object type")
     if not folder and not checksum:
         raise Conflict(f"{label} · sha256Checksum unavailable. Retry verification.")
-    if not isinstance(checksum, str) or checksum.lower() != record["sha256"].lower():
+    if (
+        not isinstance(checksum, str)
+        or (not folder and not re.fullmatch(r"[a-fA-F0-9]{64}", checksum))
+        or checksum.lower() != record["sha256"].lower()
+    ):
         mismatch("sha256Checksum")
     actual = fingerprint(
         item["id"],
@@ -335,17 +347,13 @@ def verify(item, partition, key, record, operation="verification"):
                     mismatch("mimeType")
         mismatch("name")
     prior, version = record["version"], item["version"]
-    if prior and prior != version:
-        if (
-            folder
-            and isinstance(version, str)
-            and isinstance(prior, str)
-            and re.fullmatch(r"[0-9]{1,20}", version)
-            and re.fullmatch(r"[0-9]{1,20}", prior)
-            and int(version) > int(prior)
-        ):
-            raise FolderAdvance(f"{label} · version advanced. Review folder metadata.")
+    # Drive versions also count invisible server-side changes. This only
+    # acknowledges the same protected object. It never authorizes a write.
+    if not valid_version(version) or (
+        prior != "" and (not valid_version(prior) or int(version) < int(prior))
+    ):
         mismatch("version")
+    return prior != "" and version != prior
 
 
 class Export:
@@ -354,7 +362,6 @@ class Export:
         self.local = SavedWorkspace(backend)
         self.connection = connection
         self.grant = connection.grant
-        self.reviewed_folders = frozenset()
         self.generation = profile.selection
         self.state = Manifest(profile, self.grant)
 
@@ -577,13 +584,7 @@ class Export:
         return item
 
     def verified(self, item, key, record, operation):
-        try:
-            verify(item, self.state.partition, key, record, operation)
-        except FolderAdvance:
-            # A separate owner review can authorize only the exact version seen.
-            # Recheck the whole record including the resolved parent on this GET.
-            if (record["id"], item["version"]) not in self.reviewed_folders:
-                raise
+        if verify(item, self.state.partition, key, record, operation):
             record["version"] = item["version"]
 
     def ancestry(self, parent, operation="pre-upload"):
@@ -812,9 +813,8 @@ class Export:
                 ref = "asset:" + asset
                 record = self.state.objects[ref]
                 self.ancestry(record["parent"], "before Markdown")
-                verify(
+                self.verified(
                     self.metadata(ref, record["id"]),
-                    self.state.partition,
                     ref,
                     record,
                     "before Markdown",
@@ -841,7 +841,6 @@ class Export:
         ):
             raise DriveError("Account or workspace changed. Preview again.")
         state.read()
-        self.reviewed_folders = plan.reviewed_folders
         self.begin(cancel)
         self.ids = {r["id"]: key for key, r in state.objects.items()}
         progress(self.lookup + "Checking private destination…")

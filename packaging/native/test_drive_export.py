@@ -8,7 +8,6 @@ import threading
 import time
 import unittest
 from copy import deepcopy
-from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
@@ -278,7 +277,9 @@ class ExportTests(unittest.TestCase):
         self.assertEqual(before, self.remote.files)
         self.other.update(revision=1, title="Lab setup", folder_id=None)
         item = self.remote.item("note:" + self.other["id"])
-        item["version"] = "2"
+        item.update(
+            version="2", sha256Checksum=hashlib.sha256(b"remote edit").hexdigest()
+        )
         with self.assertRaisesRegex(client.Conflict, "preserved"):
             self.export("note", self.other["id"])
         del self.remote.files[item["id"]]
@@ -454,59 +455,144 @@ class ExportTests(unittest.TestCase):
         self.assertIn("2 new", self.export())
         self.assertEqual(self.remote.ids, 8)
 
-    def test_partial_png_then_root_version_masks_note_and_can_resume(self):
-        def advance(meta, cancel):
-            if meta["appProperties"]["cyrKey"].startswith("asset:"):
-                self.remote.item(engine.ROOT)["version"] = "2"
-
+    def test_live_partial_six_folders_two_pngs_one_reservation(self):
         self.remote.home = (404, {})
-        self.remote.on_commit = advance
-        with self.assertRaisesRegex(
-            client.Conflict, "Export root.*pre-upload.*version"
-        ) as err:
-            self.export("note", self.note["id"])
-        self.assertIn("final check", str(err.exception))
-        state = self.state()
-        note = state.objects["note:" + self.note["id"]]
-        self.assertFalse(note["version"])
-        self.assertEqual(state.objects["asset:" + self.asset]["version"], "1")
-        self.assertNotIn(note["id"], self.remote.files)
-        reserved = self.remote.ids
-        plan = self.exporter().preview("note", self.note["id"], self.cancel)
-        with self.assertRaisesRegex(client.Conflict, "version advanced"):
-            self.export(plan=plan)
-        self.remote.calls.clear()
-        approved = replace(plan, reviewed_folders=frozenset({(state.destination, "2")}))
-        self.assertIn("1 new", self.export(plan=approved))
-        self.assertEqual(self.remote.ids, reserved)
-        self.assertIn(note["id"], self.remote.files)
-        self.assertEqual(sum(m == "POST" for m, _ in self.remote.calls), 1)
-        self.assertIn("1 unchanged", self.export(plan=plan))
+        parent, second = str(uuid4()), str(uuid4())
+        self.folders.append(dict(id=parent, name="Week 01", parent_id=self.sub))
+        self.note.update(folder_id=parent, revision=2)
+        image = deepcopy(self.note["document_json"][0])
+        image["props"]["url"] = "/api/assets/" + second
+        self.note["document_json"].append(image)
+        original = client.Drive.create
 
-    def test_folder_review_is_exact_and_cannot_authorize_file_changes(self):
+        def interrupt(drive, meta, body, guard):
+            if meta["mimeType"] == "text/markdown":
+                raise DriveError("Synthetic interruption")
+            return original(drive, meta, body, guard)
+
+        def read(path, cancel):
+            if path == f"assets/{second}?note_id=" + self.note["id"]:
+                return "image/png", self.pixels + b"two"
+            return self.read(path, cancel)
+
+        with patch.object(client.SavedWorkspace, "read", side_effect=read):
+            plan = self.exporter().preview("note", self.note["id"], self.cancel)
+            with (
+                patch.object(client.Drive, "create", interrupt),
+                self.assertRaisesRegex(DriveError, "Synthetic interruption"),
+            ):
+                self.export(plan=plan)
+            state = self.state()
+            original_ids = {k: r["id"] for k, r in state.objects.items()}
+            self.assertEqual(len(original_ids), 9)
+            reserved = original_ids["note:" + self.note["id"]]
+            self.assertNotIn(reserved, self.remote.files)
+            pin = state.pin.read_bytes()
+            self.assertEqual(len(self.remote.files), 8)
+            for item in self.remote.files.values():
+                item["version"] = "2"
+            self.remote.calls.clear()
+            # A single changed screenshot must still prevent the Markdown POST.
+            png = self.remote.item("asset:" + second)
+            checksum = png.pop("sha256Checksum")
+            with self.assertRaisesRegex(
+                client.Conflict, "Screenshot.*sha256Checksum unavailable"
+            ):
+                self.export(plan=plan)
+            png["sha256Checksum"] = hashlib.sha256(b"changed").hexdigest()
+            with self.assertRaisesRegex(
+                client.Conflict, "Screenshot.*sha256Checksum mismatch"
+            ):
+                self.export(plan=plan)
+            self.assertFalse(self.state().objects["note:" + self.note["id"]]["version"])
+            self.assertTrue(all(m == "GET" for m, _ in self.remote.calls))
+            png["sha256Checksum"] = checksum
+            self.assertIn("1 new", self.export(plan=plan))
+            self.assertEqual([m for m, _ in self.remote.calls if m != "GET"], ["POST"])
+            self.assertIn(reserved, self.remote.bodies)
+            self.assertEqual(self.remote.ids, 9)
+            self.assertEqual(self.state().pin.read_bytes(), pin)
+            self.assertEqual(
+                original_ids, {k: r["id"] for k, r in self.state().objects.items()}
+            )
+            self.assertEqual(
+                sum(r["version"] == "2" for r in self.state().objects.values()), 8
+            )
+            self.remote.calls.clear()
+            for item in self.remote.files.values():
+                item["version"] = "11"
+            for _ in range(2):
+                self.assertIn("0 new · 1 unchanged", self.export(plan=plan))
+            self.assertTrue(
+                all(r["version"] == "11" for r in self.state().objects.values())
+            )
+            self.assertTrue(all(m == "GET" for m, _ in self.remote.calls))
+
+    def test_version_increase_during_upload_rechecks_ancestry_and_png(self):
+        def advance(meta, cancel):
+            if meta["mimeType"] == "image/png":
+                for item in self.remote.files.values():
+                    item["version"] = "7"
+
+        self.remote.on_commit = advance
+        self.assertIn("1 new", self.export("note", self.note["id"]))
+        self.assertIn("1 unchanged", self.export("note", self.note["id"]))
+        self.assertEqual(self.state().objects[engine.ROOT]["version"], "7")
+
+    def test_increased_versions_never_authorize_drift(self):
         self.export()
-        root = self.remote.item(engine.ROOT)
-        plan = self.exporter().preview("workspace", None, self.cancel)
-        note = self.remote.item("note:" + self.note["id"])
-        plan = replace(
-            plan, reviewed_folders=frozenset({(root["id"], "2"), (note["id"], "2")})
-        )
         self.remote.calls.clear()
-        root["version"] = "3"
-        with self.assertRaisesRegex(client.Conflict, "version"):
-            self.export(plan=plan)
-        root["version"] = "2"
-        root["name"] = "changed"
-        with self.assertRaisesRegex(client.Conflict, "name mismatch"):
-            self.export(plan=plan)
-        root["name"] = engine.ROOT_NAME
-        root["shared"] = True
-        with self.assertRaisesRegex(client.Conflict, "privacy"):
-            self.export(plan=plan)
-        root["shared"] = False
-        note["version"] = "2"
-        with self.assertRaisesRegex(client.Conflict, "Markdown.*version mismatch"):
-            self.export(plan=plan)
+        for key in (
+            engine.ROOT,
+            "folder:" + self.top,
+            "asset:" + self.asset,
+            "note:" + self.note["id"],
+        ):
+            item = self.remote.item(key)
+            original = deepcopy(item)
+            changes = [
+                dict(shared=True),
+                dict(ownedByMe=False),
+                dict(trashed=True),
+                dict(parents=["elsewhere"]),
+                dict(id="different"),
+                dict(name="edited"),
+                dict(mimeType="text/plain"),
+                dict(appProperties={**item["appProperties"], "extra": "changed"}),
+                dict(appProperties={**item["appProperties"], "cyrHash": "wrong"}),
+            ]
+            if "sha256Checksum" in item:
+                changes.extend([dict(sha256Checksum="a" * 64), dict(sha256Checksum="")])
+            for change in changes:
+                with self.subTest(
+                    kind=engine.object_type(key), field=next(iter(change))
+                ):
+                    item.update(version="5", **change)
+                    before = deepcopy(item)
+                    with self.assertRaises(client.Conflict):
+                        self.export("note", self.note["id"])
+                    self.assertEqual(item, before)
+                    self.assertEqual(self.state().objects[key]["version"], "1")
+                    item.clear()
+                    item.update(deepcopy(original))
+        self.assertTrue(all(m == "GET" for m, _ in self.remote.calls))
+
+    def test_invalid_or_decreasing_version_never_reconciles(self):
+        self.export()
+        item = self.remote.item("asset:" + self.asset)
+        item["version"] = "15"
+        self.assertIn("2 unchanged", self.export())
+        self.remote.calls.clear()
+        for version in ("14", "01", 16, "0", "-1", "9.0", str(2**63), None):
+            item["version"] = version
+            with (
+                self.subTest(version=version),
+                self.assertRaisesRegex(client.Conflict, "version"),
+            ):
+                self.export()
+            self.assertEqual(
+                self.state().objects["asset:" + self.asset]["version"], "15"
+            )
         self.assertTrue(all(m == "GET" for m, _ in self.remote.calls))
 
     def test_delayed_checksum_readback_never_reposts(self):
@@ -727,7 +813,9 @@ class ExportTests(unittest.TestCase):
         item = self.remote.item("note:" + self.other["id"])
         self.other["revision"] = 2
         self.remote.calls.clear()
-        item["version"] = "9"
+        item.update(
+            version="9", sha256Checksum=hashlib.sha256(b"remote edit").hexdigest()
+        )
         with self.assertRaisesRegex(client.Conflict, "Remote change"):
             self.export("note", self.other["id"])
         del self.remote.files[item["id"]]
@@ -763,7 +851,7 @@ class ExportTests(unittest.TestCase):
             attempt()
             self.assertIn("Local update pending", d.export_status.text())
             capture("local-pending")
-            self.remote.files[reserved]["version"] = "10"
+            self.remote.files[reserved].update(version="10", name="Renamed remotely")
             attempt()
             self.assertIn("Remote change", d.export_status.text())
             capture("remote-change")
@@ -993,7 +1081,9 @@ class ExportTests(unittest.TestCase):
                     .toString()
                     .endswith(self.state().destination)
                 )
-            self.remote.item("note:" + self.other["id"])["version"] = "5"
+            self.remote.item("note:" + self.other["id"]).update(
+                version="5", name="Changed remotely"
+            )
             d.scopes["note"].click()
             self.wait(d)
             d.items.setCurrentIndex(d.items.findData(self.other["id"]))
