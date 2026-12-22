@@ -6,7 +6,6 @@ from pathlib import Path
 from uuid import UUID
 
 import pytest
-
 from app.drive_markdown import Screenshot, portable_stem, render_note, screenshot_path
 from app.models import Note
 
