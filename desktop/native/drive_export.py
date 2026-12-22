@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from . import build_identity
 from .backend import SOURCE
@@ -97,6 +97,7 @@ class Preview:
     new: int
     pending: int
     interrupted: int
+    manifest_checksum: str
 
     def describe(self):
         counts = [
@@ -174,6 +175,7 @@ class Manifest:
         self.objects = {}
         self.last = ""
         self.pending = []
+        self.checksum = ""
 
     @property
     def destination(self):
@@ -184,6 +186,8 @@ class Manifest:
             if self.path.is_symlink() or self.pin.is_symlink():
                 raise ValueError
             if not self.path.exists() and not self.pin.exists():
+                if self.checksum or self.objects:
+                    raise DriveError(DAMAGED)
                 return
             data = read_state(self.path)
             checksum = data.pop("checksum")
@@ -199,6 +203,10 @@ class Manifest:
                 raise ValueError
             objects = data["objects"]
             for key, record in objects.items():
+                if "view_hash" in record and not re.fullmatch(
+                    "[a-f0-9]{64}", record["view_hash"]
+                ):
+                    raise ValueError
                 if "update" in record:
                     intent = record["update"]
                     if (
@@ -235,6 +243,7 @@ class Manifest:
                 if (inventory_hash(previous) if previous else "") != pin:
                     raise ValueError
                 atomic(self.pin, inventory_hash(objects))
+            self.checksum = checksum
             self.objects = objects
             self.last = data["last"]
             self.pending = data["pending"]
@@ -390,6 +399,22 @@ def verify(item, partition, key, record, operation="verification"):
         prior != "" and (not valid_version(prior) or int(version) < int(prior))
     ):
         mismatch("version")
+    if not folder:
+        # Bind the exact viewer URL to the verified object, including across
+        # restart. Older manifests acquire the digest on their first valid GET.
+        link = item.get("webViewLink")
+        if not link:
+            raise Pending(f"{label} · webViewLink unavailable. Retry verification.")
+        if not isinstance(link, str) or not re.fullmatch(
+            r"https://drive\.google\.com/file/d/"
+            + re.escape(record["id"])
+            + r"/view(?:\?usp=(?:drivesdk|drive_link))?",
+            link,
+        ):
+            mismatch("webViewLink")
+        link_hash = digest(link)
+        if record.setdefault("view_hash", link_hash) != link_hash:
+            mismatch("webViewLink")
     return prior != "" and version != prior
 
 
@@ -517,6 +542,7 @@ class Export:
             new,
             pending,
             interrupted,
+            self.state.checksum,
         )
 
     def guard_note(self, plan, key):
@@ -657,7 +683,7 @@ class Export:
                 )
                 and (
                     not key.startswith(("asset:", "note:"))
-                    or item.get("sha256Checksum")
+                    or (item.get("sha256Checksum") and item.get("webViewLink"))
                 )
             ):
                 break
@@ -833,6 +859,8 @@ class Export:
             raise Pending(
                 "Markdown update pending. Cannot verify the file or checksum."
             )
+        if not isinstance(item["sha256Checksum"], str):
+            raise Pending("Update pending. Invalid remote checksum.")
         if item["sha256Checksum"].lower() != intent["sha256"]:
             self.verified(item, ref, record, "update recovery")
             return False
@@ -881,6 +909,8 @@ class Export:
             # The confirmed fields remain intact. A crash before the PATCH
             # therefore has the same recovery path as a lost response.
             record["update"] = dict(
+                # Even a retry of identical bytes consumes its preview.
+                attempt=uuid4().hex,
                 previous=record["sha256"],
                 sha256=checksum,
                 revision=revision,
@@ -966,17 +996,7 @@ class Export:
                 item, _ = self.ensure(
                     "asset:" + asset, name, bucket["id"], mime, body, guard=current
                 )
-                link = item.get("webViewLink", "")
-                if not re.fullmatch(
-                    r"https://drive\.google\.com/file/d/"
-                    + item["id"]
-                    + r"/view(?:\?usp=(?:drivesdk|drive_link))?",
-                    link,
-                ):
-                    raise Conflict(
-                        "Private image link unavailable. Check Drive and retry."
-                    )
-                images[asset] = Screenshot(key, mime, link)
+                images[asset] = Screenshot(key, mime, item["webViewLink"])
         markdown = render_note(note, names, images).encode()
 
         def before_markdown():
@@ -1021,7 +1041,13 @@ class Export:
             or self.profile.selection != self.generation
         ):
             raise DriveError("Account or workspace changed. Preview again.")
-        state.read()
+        # Bind confirmation to the exact durable state, including any
+        # interrupted attempt. Never turn a stale plan into a retry.
+        current = self.preview(plan.scope, plan.identifier, cancel)
+        if current.manifest_checksum != plan.manifest_checksum:
+            raise Pending("Export state changed. Preview again before exporting.")
+        if current != plan:
+            raise Pending(CHANGED)
         self.begin(cancel)
         self.ids = {r["id"]: key for key, r in state.objects.items()}
         progress("Checking private destination…")

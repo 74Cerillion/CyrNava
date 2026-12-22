@@ -331,6 +331,9 @@ class DriveDialog(QDialog):
                 else ""
             ),
         ):
+            # A modal confirmation runs a nested Qt event loop.
+            if self.plan is not plan or self.job:
+                return
             self.export_job(
                 "run",
                 lambda e, j: e.run(

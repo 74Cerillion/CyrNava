@@ -287,6 +287,96 @@ class ExportTests(unittest.TestCase):
         self.assertIn("1 unchanged", self.export("note", self.other["id"]))
         self.assertEqual([m for m, _ in self.remote.calls if m != "GET"], ["PATCH"])
 
+    def test_stale_local_update_preview_stops_before_drive(self):
+        self.change()
+        plan = self.exporter().preview("note", self.other["id"], self.cancel)
+        self.other["revision"] += 1
+        with self.assertRaisesRegex(client.Conflict, "changed"):
+            self.export(plan=plan)
+        self.assertFalse(self.remote.calls)
+
+    def test_stale_preview_cannot_repeat_ambiguous_patch(self):
+        self.change()
+        attempts = []
+
+        def unavailable(url, cancel, **kwargs):
+            if kwargs["method"] == "PATCH":
+                attempts.append(url)
+                return self.remote.reply(503)
+            return self.remote.exchange(url, cancel, **kwargs)
+
+        with patch.object(client, "exchange", unavailable):
+            for count in (1, 2):
+                plan = self.exporter().preview("note", self.other["id"], self.cancel)
+                with self.assertRaisesRegex(DriveError, "pending"):
+                    self.export(plan=plan)
+                self.remote.calls.clear()
+                with self.assertRaisesRegex(client.Conflict, "Export state changed"):
+                    self.export(plan=plan)
+                self.assertFalse(self.remote.calls)
+                self.assertEqual(len(attempts), count)
+
+    def test_view_link_required_before_markdown_update(self):
+        ref = self.change()
+        item = self.remote.item(ref)
+        original = item["webViewLink"]
+        for link in (
+            None,
+            original.replace("https:", "http:"),
+            original.replace(item["id"], "another-id"),
+            original + "?usp=drivesdk",
+            original + "#fragment",
+        ):
+            item["webViewLink"] = link
+            with (
+                self.subTest(link=link),
+                self.assertRaisesRegex(client.Conflict, "webViewLink"),
+            ):
+                self.export("note", self.other["id"])
+            self.assertNotIn("update", self.state().objects[ref])
+        self.assertTrue(all(m == "GET" for m, _ in self.remote.calls))
+
+    def test_postflight_link_drift_blocks_recovery_without_rewrite(self):
+        ref = self.change()
+        original = self.remote.item(ref)["webViewLink"]
+
+        def alter(entry, cancel):
+            entry["webViewLink"] = original + "?usp=drive_link"
+
+        self.remote.on_commit = alter
+        with self.assertRaisesRegex(client.Conflict, "webViewLink"):
+            self.export("note", self.other["id"])
+        self.remote.calls.clear()
+        item = self.remote.item(ref)
+        item.pop("webViewLink")
+        with self.assertRaisesRegex(client.Conflict, "webViewLink"):
+            self.export("note", self.other["id"])
+        record = self.state().objects[ref]
+        self.assertEqual(record["revision"], 1)
+        self.assertIn("update", record)
+        item["webViewLink"] = original
+        self.assertIn("1 updated", self.export("note", self.other["id"]))
+        self.assertTrue(all(m == "GET" for m, _ in self.remote.calls))
+
+    def test_legacy_manifest_binds_valid_links_and_detects_asset_drift(self):
+        self.export("note", self.note["id"])
+        state = self.state()
+        for record in state.objects.values():
+            record.pop("view_hash", None)
+        state.save()
+        self.remote.calls.clear()
+        self.assertIn("1 unchanged", self.export("note", self.note["id"]))
+        ref = "asset:" + self.asset
+        item = self.remote.item(ref)
+        self.assertEqual(
+            self.state().objects[ref]["view_hash"], engine.digest(item["webViewLink"])
+        )
+        self.assertNotIn("https://", state.path.read_text())
+        item["webViewLink"] += "?usp=drivesdk"
+        with self.assertRaisesRegex(client.Conflict, "Screenshot.*webViewLink"):
+            self.export("note", self.note["id"])
+        self.assertTrue(all(m == "GET" for m, _ in self.remote.calls))
+
     def test_update_dialog_decline(self):
         self.change()
         d = self.dialog()
@@ -300,6 +390,23 @@ class ExportTests(unittest.TestCase):
             self.wait(d)
         self.assertIn("1 to update", prompt.call_args.args[1])
         self.assertIn("simultaneous edit", prompt.call_args.args[1])
+        self.assertFalse(self.remote.calls)
+
+    def test_invalidated_preview_during_confirmation_cannot_start(self):
+        self.change()
+        dialog = self.dialog()
+        dialog.scopes["workspace"].click()
+        dialog.preview_button.click()
+        self.wait(dialog)
+        self.assertTrue(dialog.plan.updates)
+
+        def invalidate(*args):
+            dialog.clear_preview()
+            return True
+
+        with patch.object(dialog, "ask", side_effect=invalidate):
+            dialog.run_button.click()
+        self.assertFalse(dialog.job)
         self.assertFalse(self.remote.calls)
 
     def test_last_preflight_blocks_changed_object(self):
@@ -817,6 +924,8 @@ class ExportTests(unittest.TestCase):
                 self.assertRaisesRegex(DriveError, "Synthetic interruption"),
             ):
                 self.export(plan=plan)
+            with self.assertRaisesRegex(client.Conflict, "Export state changed"):
+                self.export(plan=plan)
             state = self.state()
             original_ids = {k: r["id"] for k, r in state.objects.items()}
             self.assertEqual(len(original_ids), 9)
@@ -833,16 +942,16 @@ class ExportTests(unittest.TestCase):
             with self.assertRaisesRegex(
                 client.Conflict, "Screenshot.*sha256Checksum unavailable"
             ):
-                self.export(plan=plan)
+                self.export("note", self.note["id"])
             png["sha256Checksum"] = hashlib.sha256(b"changed").hexdigest()
             with self.assertRaisesRegex(
                 client.Conflict, "Screenshot.*sha256Checksum mismatch"
             ):
-                self.export(plan=plan)
+                self.export("note", self.note["id"])
             self.assertFalse(self.state().objects["note:" + self.note["id"]]["version"])
             self.assertTrue(all(m == "GET" for m, _ in self.remote.calls))
             png["sha256Checksum"] = checksum
-            self.assertIn("1 new", self.export(plan=plan))
+            self.assertIn("1 new", self.export("note", self.note["id"]))
             self.assertEqual([m for m, _ in self.remote.calls if m != "GET"], ["POST"])
             self.assertIn(reserved, self.remote.bodies)
             self.assertEqual(self.remote.ids, 9)
@@ -857,7 +966,9 @@ class ExportTests(unittest.TestCase):
             for item in self.remote.files.values():
                 item["version"] = "11"
             for _ in range(2):
-                self.assertIn("0 new · 1 unchanged", self.export(plan=plan))
+                self.assertIn(
+                    "0 new · 1 unchanged", self.export("note", self.note["id"])
+                )
             self.assertTrue(
                 all(r["version"] == "11" for r in self.state().objects.values())
             )
@@ -1287,7 +1398,8 @@ class ExportTests(unittest.TestCase):
         with self.assertRaisesRegex(client.Conflict, "changed"):
             self.export(plan=plan)
         self.assertNotIn("note:" + added["id"], self.state().objects)
-        self.assertIn("note:" + added["id"], self.state().pending)
+        self.assertFalse(self.remote.calls)
+        self.assertFalse(self.state().path.exists())
 
     def test_shared_parent_before_upload_stops_content(self):
         def share(meta, cancel):
