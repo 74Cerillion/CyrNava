@@ -265,30 +265,82 @@ def inspect_profile(engine, release, profile, output):
     return record
 
 
+def copy_inventory(engine, profile, before, copy):
+    copy.mkdir(mode=0o700)
+    for name in before["directories"]:
+        (copy / name).mkdir(parents=True, mode=0o700, exist_ok=True)
+    for name in before["files"]:
+        target = copy / name
+        with (
+            engine.regular(profile / name).open("rb") as src,
+            target.open("xb") as dst,
+        ):
+            shutil.copyfileobj(src, dst)
+            dst.flush()
+            os.fsync(dst.fileno())
+        target.chmod(0o600)
+    engine.require(
+        inventory(engine, copy) == before, "Profile checkpoint verification failed"
+    )
+    for directory, _, _ in os.walk(copy, topdown=False):
+        engine.sync_directory(Path(directory))
+
+
+def publication_backup(
+    engine, root, profile, before, release, desktop, app_id, identifier
+):
+    """Make a private copy while holding the installation and profile locks."""
+    state = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
+    engine.require(state.is_absolute(), "Absolute state directory required")
+    base = engine.checked_path(state / app_id)
+    drive = engine.checked_path(base / "drive")
+    for data in (profile, root, drive):
+        engine.require(
+            not (base / "backups").is_relative_to(data)
+            and not data.is_relative_to(base / "backups"),
+            "Backup must be separate from live data",
+        )
+    remote = inventory(engine, drive)
+    parent = engine.private_directory(base / "backups")
+    engine.require(
+        shutil.disk_usage(parent).free
+        >= before["bytes"] + remote["bytes"] + engine.HEADROOM,
+        "Insufficient space for verified stopped backup",
+    )
+    dest = parent / identifier
+    dest.mkdir(mode=0o700)
+    print("N3: preserving private backup at", dest, flush=True)
+    for name, path, snapshot in (("native", profile, before), ("drive", drive, remote)):
+        if snapshot["exists"]:
+            copy_inventory(engine, path, snapshot, dest / name)
+        engine.require(
+            inventory(engine, path) == snapshot, "Data changed during backup"
+        )
+    for path in (
+        root / "current.json",
+        release / "installed.json",
+        release / "manifest.json",
+        desktop,
+    ):
+        copy = dest / path.name
+        engine.atomic(copy, engine.regular(path).read_bytes())
+        engine.require(
+            engine.digest(path) == engine.digest(copy), "Backup metadata mismatch"
+        )
+    engine.durable(dest / "verified.json", {"native": before, "drive": remote})
+    engine.sync_directory(dest)
+    engine.sync_directory(parent)
+    print("N3: verified complete stopped backup", flush=True)
+    return dest, drive, remote
+
+
 def checkpoint(engine, root, profile, before, identifier):
     parent = engine.private_directory(root / "checkpoints")
     destination = parent / identifier
     destination.mkdir(mode=0o700)
     if before["exists"]:
         copy = destination / "profile"
-        copy.mkdir(mode=0o700)
-        for name in before["directories"]:
-            (copy / name).mkdir(parents=True, mode=0o700, exist_ok=True)
-        for name in before["files"]:
-            target = copy / name
-            with (
-                engine.regular(profile / name).open("rb") as src,
-                target.open("xb") as dst,
-            ):
-                shutil.copyfileobj(src, dst)
-                dst.flush()
-                os.fsync(dst.fileno())
-            target.chmod(0o600)
-        engine.require(
-            inventory(engine, copy) == before, "Profile checkpoint verification failed"
-        )
-        for directory, _, _ in os.walk(copy, topdown=False):
-            engine.sync_directory(Path(directory))
+        copy_inventory(engine, profile, before, copy)
     engine.durable(destination / "manifest.json", before)
     engine.sync_directory(destination)
     engine.sync_directory(parent)
@@ -412,9 +464,6 @@ def update(
             "Insufficient update/checkpoint headroom",
         )
         identifier = uuid.uuid4().hex
-        audit = engine.private_directory(root / "maintenance") / identifier
-        audit.mkdir(mode=0o700)
-        inspect_profile(engine, old_release, profile, audit / "before.json")
         desktop = applications / (new["app_id"] + ".desktop")
         expected_desktop = (
             old_receipt.get("desktop_sha256")
@@ -428,6 +477,25 @@ def update(
             engine.digest(engine.regular(desktop)) == expected_desktop,
             "Changed desktop entry preserved",
         )
+        backup = None
+        if _source_context is not None and not disposable and not reinstall:
+            backup = publication_backup(
+                engine,
+                root,
+                profile,
+                before,
+                old_release,
+                desktop,
+                old["app_id"],
+                identifier,
+            )
+            engine.require(
+                shutil.disk_usage(root).free >= required,
+                "Insufficient space after backup",
+            )
+        audit = engine.private_directory(root / "maintenance") / identifier
+        audit.mkdir(mode=0o700)
+        inspect_profile(engine, old_release, profile, audit / "before.json")
         journal = {
             "format": 3,
             "id": identifier,
@@ -491,6 +559,15 @@ def update(
                 inventory(engine, profile) == before,
                 "Profile changed while staging; no activation",
             )
+            if backup:
+                dest, drive, remote = backup
+                engine.require(
+                    inventory(engine, drive)
+                    == inventory(engine, dest / "drive")
+                    == remote
+                    and inventory(engine, dest / "native") == before,
+                    "Backup or Drive state changed while staging. Stop for review.",
+                )
             receipt = {
                 "format": 1,
                 "root": str(root),
@@ -523,6 +600,7 @@ def update(
             "profile_bytes_unchanged": True,
             "native_GUI": "NOT EXECUTED",
             "previous_release_retained": True,
+            "private_backup": str(backup[0]) if backup else None,
             "host_policy_changed": False,
         }
 

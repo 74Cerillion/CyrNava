@@ -82,6 +82,9 @@ ROOT_FILES = (
     ".nvmrc",
     "README.md",
     "BACKUP_RESTORE.md",
+    "install_cyrnava.sh",
+    "CHANGELOG.md",
+    "docs/native-release-notes-v0.1.1.md",
     "install.sh",
     "update.sh",
     "desktop/install_engine.py",
@@ -413,6 +416,23 @@ def free_space(work, root):
         )
 
 
+def source_inventory(metadata, sources):
+    return {
+        "format": 1,
+        "mode": "source-online",
+        "initial_trust": (
+            "User-selected versioned GitHub source; inventory is change detection, "
+            "not independent authentication"
+        ),
+        "repository": metadata["repository"],
+        "version": metadata["release_version"],
+        "files": {
+            name: {"sha256": sha(path), "bytes": path.stat().st_size}
+            for name, path in sources.items()
+        },
+    }
+
+
 def assemble(root, work, metadata, sources, frontend, *, disposable):
     release = module("source_release_primitives", root / "packaging/native/release.py")
     apparmor = module("source_apparmor", root / "packaging/native/apparmor_support.py")
@@ -500,20 +520,7 @@ def assemble(root, work, metadata, sources, frontend, *, disposable):
                 "mode": mode,
                 "sha256": hashlib.sha256(content).hexdigest(),
             }
-    source_record = {
-        "format": 1,
-        "mode": "source-online",
-        "initial_trust": (
-            "User-selected versioned GitHub source; inventory is change detection, "
-            "not independent authentication"
-        ),
-        "repository": metadata["repository"],
-        "version": metadata["release_version"],
-        "files": {
-            name: {"sha256": sha(path), "bytes": path.stat().st_size}
-            for name, path in sources.items()
-        },
-    }
+    source_record = source_inventory(metadata, sources)
     release.write_json(work / "source-inventory.json", source_record)
     engine = module("source_manifest_engine", root / "desktop/install_engine.py")
     manifest = {

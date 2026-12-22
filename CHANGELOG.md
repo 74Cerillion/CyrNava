@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.1.1
+
+- Add optional native Google Drive connection, Desktop OAuth import and explicit private Markdown publication with screenshots.
+- Update verified Markdown by stable file ID, skip unchanged notes, preserve detected conflicts and reconcile interrupted writes. Local data stays authoritative.
+- Retrieve immutable, digest-checked GitHub source releases with standalone installation and update scripts.
+- Preserve the existing profile and previous release during the reviewed 0.1.0 upgrade. Verify a separate private backup including Drive state and retain the transaction checkpoint.
+- Align application, sidebar and portable backup versions. See [release notes](docs/native-release-notes-v0.1.1.md).
+
 ## 0.1.0
 
 - Native Ubuntu 26.04 x86_64 / GNOME Wayland desktop application with the verified Qt/PySide/WebEngine 6.11.3 stack.

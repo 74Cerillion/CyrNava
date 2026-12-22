@@ -1,22 +1,80 @@
-> **Current release model: source-first GitHub repository with an online dependency installer.**
-> Target: Ubuntu 26.04 x86_64 / GNOME Wayland,
-> system CPython 3.14 and the pinned Qt/PySide/WebEngine 6.11.3 stack. From a
-> reviewed versioned source snapshot, the public entry points are `bash install.sh`
-> and, after saving and closing CyrNava, `bash update.sh`. Dependencies come
-> directly from official upstream services and
-> the frontend is built locally; no bundled-wheel archive is required. See the
-> [native installation/manual-update guide](docs/native-installation.md),
-> [release preparation notes](docs/native-release-notes-v0.1.0.md) and
-> [dependency/source obligations](docs/native-source-obligations.md).
-> Original code is MIT, Copyright (c) 2026 74Cerillion. Flatpak is paused historical/fallback.
-
 # CyrNava
 
-**v0.1.0 MVP · local knowledge workspace · native Ubuntu desktop**
+**v0.1.1 · local knowledge workspace · native Ubuntu desktop**
 
-CyrNava organizes cybersecurity learning and documentation into folders and rich-text notes on your computer. SQLite stores native documents and templates; local files store note images. There are no runtime accounts, cloud services or external API calls. Engagement, host and vulnerability management are future work, not current features.
+CyrNava organizes cybersecurity learning and documentation into nested folders and rich-text notes. SQLite stores your documents and templates. Your screenshots live alongside the database. Editing, search, saving and recovery work offline without an account. Optional Google Drive publication sends only the saved content you select and confirm.
 
-Original code is MIT licensed, Copyright (c) 2026 74Cerillion. Use a reviewed versioned source from [GitHub Releases](https://github.com/74Cerillion/CyrNava/releases) and follow the [native installation guide](docs/native-installation.md), including prerequisites and installation-specific AppArmor setup before first desktop launch.
+[Fresh installation](#fresh-installation) · [Update](#update-an-existing-installation) · [Backups and rollback](#backups-and-rollback) · [Google Drive](#optional-google-drive-setup) · [Release notes](docs/native-release-notes-v0.1.1.md)
+
+## Fresh installation
+
+Use **Ubuntu 26.04 LTS x86_64 with GNOME Wayland** as your normal user. Read the [native prerequisites and AppArmor guide](docs/native-installation.md) first. Internet access, curl, system CPython 3.14 with venv, build tools and the listed system libraries are required. The scripts use Node 24 and npm 11 for the build and can fetch a verified private copy. The installer builds locally and retrieves pinned providers directly from upstream.
+
+Use these commands after [v0.1.1 is published](https://github.com/74Cerillion/CyrNava/releases/tag/v0.1.1). Run **one** procedure in a fresh terminal. Confirm the script hash against the reviewed release. Never run the script with sudo. Both entry points look up the latest stable immutable release on GitHub. They verify its source asset using GitHub's SHA-256 digest and the release inventory. They stop on missing metadata or a failed check. Initial trust rests on the reviewed publisher and GitHub. No independent signing key is claimed.
+
+```bash
+set -eu
+umask 077
+work=$(mktemp -d)
+cd "$work"
+curl -fL --proto '=https' --proto-redir '=https' --max-time 120 -o install.sh https://github.com/74Cerillion/CyrNava/releases/download/v0.1.1/install.sh
+printf '%s  %s\n' 30af2ce1e4e57052056dc988adcf6322aebd3473f703f000ea741608501be2ce install.sh | sha256sum --check -
+bash ./install.sh
+```
+
+1. Let setup finish. Save the printed **Verified source and recovery tools** directory privately. A clean installation includes all features in one pass. An existing program, workspace or desktop entry is preserved and blocks installation.
+2. Review the generated application-specific AppArmor profile. An administrator must separately approve the exact command printed by setup on a new machine. Existing or partially loaded policies require review. Never disable the sandbox. The installer does not change global policy.
+3. After enforcement is confirmed, run the printed `cyrnava-native --check` command. On **PASS**, press **Super**, search **CyrNava** and open it. The first native start creates the private workspace. Create a note, wait for **Saved**, then close and reopen to check it. No Google connection is required.
+
+## Update an existing installation
+
+For an existing supported source-online desktop release, finish all edits and uploads, wait for **Saved**, then close every CyrNava window. Preserve a separate verified stopped-profile backup before upgrading. Keep the previous release and your system keyring. Run the following from a regular terminal.
+
+```bash
+set -eu
+umask 077
+work=$(mktemp -d)
+cd "$work"
+curl -fL --proto '=https' --proto-redir '=https' --max-time 120 -o update.sh https://github.com/74Cerillion/CyrNava/releases/download/v0.1.1/update.sh
+printf '%s  %s\n' 923dc81ff76fffa220611dd536f66b57239fcca5ab10926426a2ff240029155a update.sh | sha256sum --check -
+bash ./update.sh
+```
+
+The updater reports the installed and published versions. An identical verified release exits without rebuilding or touching the installed program or workspace. A supported upgrade verifies the installed program and dependencies, confirms the application is stopped, creates a private backup and checkpoint, and switches the existing launcher to the new release only after validation. No workspace import or schema change is needed. Stop on an incompatible install, busy lock or unresolved journal.
+
+After success, run the printed check. Open **Super → CyrNava** and verify the sidebar version, active workspace, notes, folders, screenshots and preferences before editing. Use the same Ubuntu account and XDG paths.
+
+## Backups and rollback
+
+The native profile at `$XDG_DATA_HOME/cyrnava/native` holds all workspace generations, SQLite databases, assets, preferences, draft storage and Drive pairing data. Keep the entire tree together with `$XDG_STATE_HOME/io.github._74Cerillion.CyrNava/drive` if present. Defaults are `$HOME/.local/share` and `$HOME/.local/state` respectively. Before activation the updater verifies a separate copy in the application's XDG state `backups` directory plus a checkpoint inside the installation. Keep backups private, preferably with an offline copy on another trusted volume. They are unencrypted. Keep Secret Service intact. [Portable backups](BACKUP_RESTORE.md) omit some desktop state.
+
+- **Interrupted download** — if activation never started, check connectivity and free space and rerun the same script.
+- **Interrupted transaction** — leave the application closed. Keep all journals, releases and backups. From the verified source directory printed by the script, run the recovery command below only when `transaction.json` exists and the interruption has been reviewed.
+- **Completed upgrade** — to select the prior compatible program, first close CyrNava and make another verified backup of current data. Use the rollback command once. It preserves the current workspace and does not rewind the database or Drive content.
+
+```bash
+program="${XDG_DATA_HOME:-$HOME/.local/share}/cyrnava-application"
+# Choose only the applicable command after review. Remove its leading comment marker.
+# bash ./install_cyrnava.sh recover --root "$program"
+# bash ./install_cyrnava.sh rollback --root "$program"
+```
+
+Stop if a guard refuses recovery. Never remove a retained release, lock or journal to force an update. See [native maintenance](docs/native-installation.md#manual-source-updates-recovery-and-uninstall).
+
+## Optional Google Drive setup
+
+CyrNava exports a private Markdown reading copy with associated screenshots, portable relative references and private Drive links. Your saved local workspace remains authoritative. Drive exports cannot replace complete local backups. The application has no embedded Google registration or account. If your maintainer supplied a trusted Desktop client registration and enabled your account, start at step 6.
+
+1. **Create a project.** Sign in to [Google Cloud Console](https://console.cloud.google.com/). Choose **Menu → IAM & Admin → Create a Project**, enter a descriptive name, select the organization or location if required, and click **Create**. Select that project in the top bar. [Google project guide](https://developers.google.com/workspace/guides/create-project)
+2. **Enable Drive.** Go to **APIs & Services → Library**, search for **Google Drive API**, open it and click **Enable**. Confirm the selected project. [Enable APIs](https://developers.google.com/workspace/guides/enable-apis)
+3. **Configure consent.** Open **Google Auth Platform → Branding → Get started** if prompted. Supply an app name and support email. Click **Next**. Choose **External** for personal Google accounts or **Internal** only for an eligible organization. Enter the contact email, review Google's policy and complete **Continue → Create**. For External apps in Testing, open **Audience → Test users → Add users**, enter each eligible Google account email, including your own, and **Save**. Organization restrictions still apply. [Branding and audience](https://developers.google.com/workspace/guides/configure-oauth-consent)
+4. **Limit access.** Open **Google Auth Platform → Data Access → Add or remove scopes**. Search for `https://www.googleapis.com/auth/drive.file`, select only that Drive scope, then **Update → Save**. Avoid full Drive access. [Google's scope guidance](https://developers.google.com/workspace/drive/api/guides/api-specific-auth)
+5. **Create the client.** Open **Clients → Create client → Application type → Desktop app**. Name it, click **Create**, then **Download JSON** in the creation dialog. Store that file privately. A web client, service account or saved token file will be rejected. [Desktop credentials](https://developers.google.com/workspace/guides/create-credentials#desktop-app) · [Download JSON](https://support.google.com/cloud/answer/15544987?hl=en)
+6. **Import in CyrNava.** Ensure GNOME Keyring / Secret Service is unlocked and `secret-tool` from `libsecret-tools` is available. Choose **Google Drive… → Advanced Configuration → Import desktop client JSON…**. Select the downloaded file and click **Open**. Keep it out of Git, shared folders and support reports.
+7. **Connect.** Click **Connect Google Drive**, choose the eligible account in the system browser and review consent. Return to CyrNava and check the verified identity. Enter your Google password only on Google's site. CyrNava handles tokens automatically. Access tokens stay in memory and refresh authorization is stored through Secret Service. Connecting does not export anything.
+8. **Publish.** Wait for **Saved**. Choose **Individual note** and a note, **Folder** and a folder including descendants, or **Entire workspace**. Click **Preview**, review counts, account and destination, then **Export now… → Yes**. Click **Open in Drive** to view **My Drive → CyrNava Exports**.
+9. **Update.** Edit locally, wait for **Saved**, preview the same scope, check the updates and confirm. Markdown keeps its Drive ID. Unchanged content is skipped. Use one publisher. A simultaneous remote edit after verification can be overwritten. Detected conflicts are preserved and require review. Remote renames and moves are deferred. Local deletions and removed screenshots leave previously published copies in Drive.
+10. **Manage access.** Choose **Switch account…** to authorize another account or **Disconnect** to revoke access. To change registrations, disconnect first. If authorization expires, unlock the keyring and click **Check connection**. Reconnect if required. External apps in Testing using Drive may need fresh authorization [after seven days](https://developers.google.com/identity/protocols/oauth2#expiration). If consent is blocked, verify the selected project, audience, eligible email and organization policy. After interruption, preview the affected scope again. Preserve the existing export state.
 
 ## Rebranding and existing installations
 
@@ -24,20 +82,9 @@ The application is now **CyrNava**, formerly ENGAGE. The repository is [74Cerill
 
 Existing `engage/engage.sqlite3`, image files, browser keys (`engage.*`), program/state directories and `org.engage.*.desktop` filenames deliberately remain stable compatibility identifiers. This preserves notes, templates, drafts, appearance and existing icons without copying or deleting a live profile. Desktop/menu **display names** become CyrNava when reinstalled. New environment variables use `CYRNAVA_API_PORT`, `CYRNAVA_E2E_RELEASE` and `CYRNAVA_SUPERVISOR_SECRET`; their `ENGAGE_*` counterparts remain compatibility aliases. No schema or document migration is required for rebranding.
 
-**Native Installations**
-CyrNava is intended for use with linux. Functionality has not been confirmed on Windows, Mac, or otherwise and would likely fail. CyrNava should function across all Linux distributions, however all testing was conducted utilizing Ubuntu LTS 26. 
-
-To download CyrNava:
-1. Download the installation script at this link, ensuring you take note of its location: https://github.com/74Cerillion/CyrNava/blob/main/INSTALLATION.py
-2. Open a terminal and navigate to the folder location in which you saved that script
-3. Run the following command in your terminal: /usr/bin/python3 -B -I ./install_cyrnava.py
-4. When prompted, type 'INSTALL' to confirm installation
-5. Enter your Sudo password
-6. Review the displayed AppArmor policy
-7. Copy and Paste the SHA256 hash that it gives you to approve the final installation
-
 ## Features
 
+- Optional manual Google Drive publication of saved Markdown and linked screenshots.
 - Two-pane workspace with nested folders, notes, rename, move and confirmed deletion.
 - Keyboard tree navigation and a dedicated BlockNote editor supporting headings, paragraphs, lists, checkboxes, quotes, inline formatting and plain code blocks.
 - Persistent clipboard screenshots and PNG/JPEG/WebP uploads.
@@ -54,7 +101,7 @@ Use **Appearance** in the toolbar above the note to choose **Light**, **Dark**, 
 
 The standard preference is browser-local under `engage.appearance.v1` (`light`, `dark`, or Mantine's `auto` for System). The additional `cyrnava.theme.v1` key records the branded skin without replacing the previous standard preference. It survives reload/restart at the same browser profile and origin, including port. Invalid/missing values fall back to System. If localStorage is blocked, changing appearance still works for the current page, but persistence is unavailable. It is a browser preference, so it is not part of a SQLite backup. User-applied document colors remain intentional formatting; appearance does not rewrite them.
 
-The release includes a small local startup script to reduce initial light flashes. No backend, data migration, external service or additional package is required. Update an installed desktop copy using the existing installer after review; editing this checkout does not update the installed application automatically.
+The release includes a small local startup script to reduce initial light flashes. No backend, data migration, external service or additional package is required. Update an installed desktop copy using the reviewed update script; editing this checkout does not update the installed application automatically.
 
 ## Navigation and templates
 
@@ -204,6 +251,8 @@ With tree focus: Up/Down traverse visible items; Right expands/enters; Left coll
 
 ## Local data storage
 
+For the native application use the [complete native profile](#backups-and-rollback). The following paths apply to the browser/developer workflow.
+
 - Absolute `$XDG_DATA_HOME`: `$XDG_DATA_HOME/engage/engage.sqlite3` and `$XDG_DATA_HOME/engage/assets/`.
 - Otherwise: `~/.local/share/engage/engage.sqlite3` and adjacent `assets/`.
 
@@ -247,7 +296,7 @@ On minimal Ubuntu, `npx playwright install --with-deps chromium` also installs b
 
 ## Known limitations
 
-Unsaved title/document edits have browser-local recovery snapshots when storage is available; failures are reported. Reopening offers recovery with the original base revision, preserving conflict checks. Browser storage deletion/private browsing/storage failure can still lose drafts, and in-flight image files must be reselected if closed before upload completes. There is no automatic merge, authentication, encryption, live backup or multi-user support. Removed image blocks retain owned files until note deletion. Image normalization removes metadata and recompresses JPEG: CyrNava is not forensic-original evidence storage. Cross-note image blocks must be re-uploaded. Screen readers and full WCAG conformance are unverified. Existing large-bundle and Starlette/HTTPX deprecation warnings remain.
+Unsaved title/document edits have browser-local recovery snapshots when storage is available; failures are reported. Reopening offers recovery with the original base revision, preserving conflict checks. Browser storage deletion/private browsing/storage failure can still lose drafts, and in-flight image files must be reselected if closed before upload completes. There is no automatic merge, at-rest encryption, live backup or multi-user editing. Removed image blocks retain owned files until note deletion. Image normalization removes metadata and recompresses JPEG: CyrNava is not forensic-original evidence storage. Cross-note image blocks must be re-uploaded. Screen readers and full WCAG conformance are unverified. Existing large-bundle and Starlette/HTTPX deprecation warnings remain.
 
 ## License
 
@@ -260,4 +309,4 @@ No BlockNote XL package is used.
 
 ## Development
 
-See [testing](#testing), [architecture](docs/architecture.md) and the [changelog](CHANGELOG.md). The current native source-first release is described in the [release notes](docs/native-release-notes-v0.1.0.md).
+See [testing](#testing), [architecture](docs/architecture.md) and the [changelog](CHANGELOG.md). The current native source-first release is described in the [release notes](docs/native-release-notes-v0.1.1.md).

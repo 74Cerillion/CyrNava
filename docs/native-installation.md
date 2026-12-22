@@ -2,59 +2,48 @@
 
 ## Current source-first native installation
 
-Use the reviewed **v0.1.0** source checkout or source ZIP from
-[GitHub Releases](https://github.com/74Cerillion/CyrNava/releases), followed by
-`bash install.sh`. N1–N4 are owner-accepted. The source-first installation and
-compatible update passed [CI 41648248846](https://github.com/74Cerillion/CyrNava/actions/runs/41648248846)
-for commit `383970f4af683aad154eb1bccaafdd5a932d8b76`; the final publication commit
-must also complete required CI. The older offline artifact and CI 41621033436
-retain their original scope.
+Use the [v0.1.1 public entry points](../README.md#fresh-installation) from
+[GitHub Releases](https://github.com/74Cerillion/CyrNava/releases).
+For each invocation the script requests GitHub's latest release, requires a
+stable immutable tag and verifies the official SHA-256 and exact size of the
+named source ZIP. A draft, prerelease, moving branch or missing digest fails
+closed. Keep the printed private source directory for recovery. Verify the
+script against the reviewed release before execution.
 
 Supported target: Ubuntu 26.04 x86_64 / GNOME Wayland, ordinary system
 `/usr/bin/python3.14`, Node 24.x and npm 11.x for installation/build only,
 and the unchanged pinned Qt/PySide/Shiboken/WebEngine 6.11.3 family.
 The reviewed development tools are Node 24.19.0 and npm 11.6.2.
-No Node/npm server or external browser is needed after installation.
+No Node/npm server is used at runtime. Optional Google authentication opens the system browser.
 
 ### Obtain and review an immutable source version
 
-Use tag `v0.1.0` or its exact reviewed release commit. A source ZIP has
-no Git history; installation does not require `.git`. A Git clone can be checked
-out detached at the selected commit. Do not install from an automatically moving
-branch, fetch changes during installation, or copy in an old built frontend.
+For exact v0.1.1 maintenance use the reviewed tag and the named
+`CyrNava-v0.1.1-source.zip` asset, verified against SHA256SUMS. The scripts
+download this asset automatically when v0.1.1 is latest. Each later use of a
+public script selects the latest published stable release. GitHub and the
+reviewed publisher supply initial trust. A co-located hash alone cannot
+authenticate an untrusted script. Never refresh the inventory to bypass drift.
 
-Initial trust is in the repository/source you chose to execute. The included
-per-file inventory detects changed/missing build inputs and binds the locks; a
-hash stored beside an untrusted installer does not independently authenticate
-that installer. A signed tag can add authenticity when an owner-approved key
-and verification procedure actually exist; no such identity is invented here.
-Do not refresh the source inventory merely to bypass an unexpected mismatch.
+The public installer can provision a hash-verified private Node 24.19.0
+build tool if Node 24 and npm 11 are unavailable. A manual
+`bash install.sh --check-prerequisites` checks the existing build tools only.
+For an explicitly selected, privately extracted and verified source release,
+`bash install.sh --local` and `bash update.sh --local` use the local source engine
+with existing build tools. Use the default public mode for normal installation.
 
-From that source directory:
-
-```bash
-bash install.sh --check-prerequisites
-bash install.sh
-```
-
-The first command checks source/locks, platform/interpreter and required tools.
-Neither command silently uses sudo or installs host packages. Missing prerequisites
-are reported before preparation. Node/npm, compiler, readelf/ldd, GSettings/GIO,
-desktop-file-utils, AppArmor/parser and Python venv/ensurepip must be available.
-The installed Qt provider check also refuses missing native graphics/font/NSS/
-sound libraries and conflicting Qt providers before activation.
-
-If Ubuntu prerequisites are missing, review this proposed administrative action
-and explicitly approve/execute it yourself; the installer does not run it:
+Missing Ubuntu prerequisites require separate administrator review. Never
+run either entry point as root. Review any missing packages before approving
+the appropriate subset of the following commands.
 
 ```text
 sudo apt-get update
-sudo apt-get install --no-install-recommends python3.14-venv build-essential desktop-file-utils apparmor-utils libglib2.0-bin libnss3 libnspr4 libasound2t64 libegl1 libopengl0 libxkbcommon-x11-0 libxcb-cursor0 libxcomposite1 libxdamage1 libxrandr2 libxtst6 libfontconfig1
+sudo apt-get install --no-install-recommends ca-certificates curl python3.14-venv build-essential desktop-file-utils apparmor apparmor-utils libglib2.0-bin libnss3 libnspr4 libasound2t64 libegl1 libopengl0 libxkbcommon-x11-0 libxcb-cursor0 libxcomposite1 libxdamage1 libxrandr2 libxtst6 libfontconfig1
 ```
 
-Obtain supported Node/npm versions through a reviewed official installation
-method if the existing Ubuntu-provided versions do not meet the check. Do not
-automatically upgrade global npm/Python or disable host security to proceed.
+Optional Drive access also requires an unlocked GNOME Keyring / Secret Service.
+If needed, separately approve `sudo apt install --no-install-recommends libsecret-tools`.
+The scripts never change global dependencies, AppArmor or namespace settings.
 
 ### What installation does
 
@@ -176,11 +165,10 @@ permission changes are supported.
 
 ### Manual source updates, recovery and uninstall
 
-Download/review the newer immutable source version. Save uploads/notes and close
-all CyrNava GUI/backend processes, then from the newer source directory:
+Follow the [public update procedure](../README.md#update-an-existing-installation).
+Save notes and close all windows before running the verified entry point.
 
 ```bash
-bash update.sh --check-prerequisites
 bash update.sh
 ```
 
@@ -196,6 +184,16 @@ test. Only the application version in the npm lock changed. Other source pairs
 still require identical frontend inputs. Schema 5, the local storage contract,
 Qt, dependencies and bootstrap stay unchanged.
 The inventory detects drift. Authenticate the reviewed source independently.
+
+For a source-online upgrade, while the application and profile locks are
+held, the updater copies the complete profile, optional Drive state, current
+selection, desktop entry, installed receipt and prior manifest to a fresh
+private directory under `$XDG_STATE_HOME/io.github._74Cerillion.CyrNava/backups`
+(default state root `$HOME/.local/state`). It verifies the files before staging
+and rechecks profile and Drive data before activation. The limit per tree
+is 4 GiB and 50,000 files. An unsafe file or a busy profile stops the update.
+The independent checkpoint in the installation remains available. Keep
+the printed paths private. A verified identical release requires no activation.
 
 Before upgrading, close all windows, let saves finish and verify a separate,
 private stopped copy of the entire native profile and any Drive state directory.
