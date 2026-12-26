@@ -71,7 +71,7 @@ class SourceInstallTests(unittest.TestCase):
                     "format": 1,
                     "mode": "source-online",
                     "release_version": "0.1.0-n4.2",
-                    "repository": "https://github.com/74Cerillion/CyrNava",
+                    "repository": "https://github.com/xCerillion/CyrNava",
                     "target": source.TARGET,
                     "locked_inputs": {},
                     "source_files": {},
@@ -98,6 +98,15 @@ class SourceInstallTests(unittest.TestCase):
         self.assertFalse(
             any("injected" in name or "private.json" in name for name in files)
         )
+
+    def test_new_inventory_requires_canonical_repository(self):
+        self.source_fixture()
+        path = self.root / source.METADATA
+        metadata = json.loads(path.read_text())
+        metadata["repository"] = "https://github.com/74Cerillion/CyrNava"
+        path.write_text(json.dumps(metadata))
+        with self.assertRaisesRegex(ValueError, "target/repository mismatch"):
+            source.verified_source(self.root)
 
     def test_changed_source_rejected(self):
         self.source_fixture()

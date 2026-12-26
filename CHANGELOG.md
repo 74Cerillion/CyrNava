@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.2
+
+- Use the canonical xCerillion/CyrNava repository and verify its numeric owner and repository identities before downloading native releases.
+- Support direct updates from reviewed native v0.1.0 and v0.1.1 builds. Use the [new scripts](docs/native-release-notes-v0.1.2.md) and keep the existing workspace.
+
 ## 0.1.1
 
 - Add optional native Google Drive connection, Desktop OAuth import and explicit private Markdown publication with screenshots.

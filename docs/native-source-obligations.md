@@ -9,7 +9,7 @@ reviewed npm lock to build the frontend locally, and creates the native private
 environment. Manual updates use `bash update.sh`. The offline implementation and
 its unresolved findings remain historical, not additional native-release gates.
 Source-first CI
-[41648248846](https://github.com/74Cerillion/CyrNava/actions/runs/41648248846)
+[41648248846](https://github.com/xCerillion/CyrNava/actions/runs/41648248846)
 passed clean installation, a distinct compatible online update and profile-byte
 preservation for commit `383970f4af683aad154eb1bccaafdd5a932d8b76`.
 These results apply to that exact source and compatibility scope. CI 41621033436

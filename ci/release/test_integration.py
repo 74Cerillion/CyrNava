@@ -358,14 +358,14 @@ class WorkflowTests(unittest.TestCase):
         c = {
             "GITHUB_ACTIONS": "true",
             "GITHUB_EVENT_NAME": "workflow_dispatch",
-            "GITHUB_REPOSITORY": "74Cerillion/CyrNava",
+            "GITHUB_REPOSITORY": "xCerillion/CyrNava",
             "GITHUB_REF": ref,
-            "GITHUB_ACTOR": "74Cerillion",
-            "GITHUB_TRIGGERING_ACTOR": "74Cerillion",
+            "GITHUB_ACTOR": "xCerillion",
+            "GITHUB_TRIGGERING_ACTOR": "xCerillion",
             "GITHUB_RUN_ATTEMPT": "1",
             "GITHUB_SHA": sha,
             "GITHUB_WORKFLOW_SHA": sha,
-            "GITHUB_WORKFLOW_REF": "74Cerillion/CyrNava/.github/workflows/p5c.yml@"
+            "GITHUB_WORKFLOW_REF": "xCerillion/CyrNava/.github/workflows/p5c.yml@"
             + ref,
             "P5C_AUTHORIZATION": "P5C-owner-authorized-disposable-integration-only",
         }

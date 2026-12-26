@@ -312,6 +312,39 @@ class SourceEngineTests(unittest.TestCase):
                     ):
                         operations.compatible(engine, *manifests)
 
+    def test_identity_release_accepts_only_both_reviewed_predecessors(self):
+        builds = []
+        for version in ("0.1.0", "0.1.1", "0.1.2"):
+            build = copy.deepcopy(self.manifest)
+            build["version"] = version
+            build["files"][operations.IDENTITY] = self.info(b"candidate")
+            build["source_contract"]["frontend_sha256"] = sha(version.encode())
+            builds.append(build)
+        pins = tuple(map(operations.source_binding, builds))
+        with (
+            patch.object(operations, "FF027_PAIR", pins[:2]),
+            patch.object(operations, "IDENTITY_RELEASE", pins[2]),
+        ):
+            for old in builds[:2]:
+                operations.compatible(engine, old, builds[2])
+                with self.assertRaises(ValueError):
+                    operations.compatible(engine, builds[2], old)
+                for side in (0, 1):
+                    for field in ("version", "app_id", "contract", "file"):
+                        pair = copy.deepcopy([old, builds[2]])
+                        target = pair[side]
+                        if field == "contract":
+                            target["source_contract"]["frontend_sha256"] = sha(b"drift")
+                        elif field == "file":
+                            target["files"]["application/other.py"] = self.info(b"x")
+                        else:
+                            target[field] = "unexpected"
+                        with (
+                            self.subTest(old=old["version"], side=side, field=field),
+                            self.assertRaises(ValueError),
+                        ):
+                            operations.compatible(engine, *pair)
+
     def test_source_frontend_output_can_vary_only_with_identical_inputs(self):
         old = copy.deepcopy(self.manifest)
         new = copy.deepcopy(old)

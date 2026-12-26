@@ -130,6 +130,17 @@ def fingerprint(path):
     }
 
 
+@pytest.mark.parametrize("prefix", [OLD, "https://github.com/xCerillion/"])
+def test_push_rewrite_blocks_migration_before_backup(migration, tmp_path, prefix):
+    repo, _, _, _, invoke = migration
+    git(repo, "config", "url.https://example.invalid/.pushInsteadOf", prefix)
+    result = invoke()
+    assert result.returncode != 0
+    assert "rewrit" in result.stderr
+    assert git(repo, "remote", "get-url", "origin") == OLD
+    assert not (tmp_path / "backups").exists()
+
+
 def test_dry_run_does_not_modify_repository_profile_or_create_backups(
     migration, tmp_path
 ):
@@ -146,14 +157,22 @@ def test_dry_run_does_not_modify_repository_profile_or_create_backups(
 @pytest.mark.parametrize(
     "origin,expected",
     [
-        (OLD, "https://github.com/74Cerillion/CyrNava.git"),
+        (OLD, "https://github.com/xCerillion/CyrNava.git"),
+        (
+            "https://github.com/74cerillion/CyrNava.git",
+            "https://github.com/xCerillion/CyrNava.git",
+        ),
+        (
+            "https://github.com/xCerillion/CyrNava.git",
+            "https://github.com/xCerillion/CyrNava.git",
+        ),
         (
             "git@github.com:74Cerillion/PEngage_Pentest-Engagement-Manager-.git",
-            "git@github.com:74Cerillion/CyrNava.git",
+            "git@github.com:xCerillion/CyrNava.git",
         ),
         (
             "ssh://git@github.com/74Cerillion/CyrNava.git",
-            "ssh://git@github.com/74Cerillion/CyrNava.git",
+            "ssh://git@github.com/xCerillion/CyrNava.git",
         ),
     ],
 )
@@ -228,7 +247,7 @@ def test_unsafe_preflight_stops_without_mutating_repo(migration, tmp_path, condi
             "set-url",
             "--push",
             "origin",
-            "git@github.com:74Cerillion/CyrNava.git",
+            "git@github.com:xCerillion/CyrNava.git",
         )
     elif condition == "wal-sidecar":
         (data / "engage.sqlite3-wal").write_bytes(b"retain")
