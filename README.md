@@ -1,24 +1,28 @@
 # CyrNava
 
-**v0.1.1 · local knowledge workspace · native Ubuntu desktop**
+**v0.1.2 · local knowledge workspace · native Ubuntu desktop**
 
 CyrNava organizes cybersecurity learning and documentation into nested folders and rich-text notes. SQLite stores your documents and templates. Your screenshots live alongside the database. Editing, search, saving and recovery work offline without an account. Optional Google Drive publication sends only the saved content you select and confirm.
 
-[Fresh installation](#fresh-installation) · [Update](#update-an-existing-installation) · [Backups and rollback](#backups-and-rollback) · [Google Drive](#optional-google-drive-setup) · [Release notes](docs/native-release-notes-v0.1.1.md)
+[Fresh installation](#fresh-installation) · [Update](#update-an-existing-installation) · [Backups and rollback](#backups-and-rollback) · [Google Drive](#optional-google-drive-setup) · [Release notes](docs/native-release-notes-v0.1.2.md)
 
 ## Fresh installation
 
 Use **Ubuntu 26.04 LTS x86_64 with GNOME Wayland** as your normal user. Read the [native prerequisites and AppArmor guide](docs/native-installation.md) first. Internet access, curl, system CPython 3.14 with venv, build tools and the listed system libraries are required. The scripts use Node 24 and npm 11 for the build and can fetch a verified private copy. The installer builds locally and retrieves pinned providers directly from upstream.
 
-Use these commands after [v0.1.1 is published](https://github.com/74Cerillion/CyrNava/releases/tag/v0.1.1). Run **one** procedure in a fresh terminal. Confirm the script hash against the reviewed release. Never run the script with sudo. Both entry points look up the latest stable immutable release on GitHub. They verify its source asset using GitHub's SHA-256 digest and the release inventory. They stop on missing metadata or a failed check. Initial trust rests on the reviewed publisher and GitHub. No independent signing key is claimed.
+The canonical repository is [xCerillion/CyrNava](https://github.com/xCerillion/CyrNava). The [immutable v0.1.1 release](https://github.com/xCerillion/CyrNava/releases/tag/v0.1.1) predates the account rename. Its two published scripts still request the former location. Do not reuse those scripts. Existing installations can continue working offline.
+
+Use one procedure below after [v0.1.2 is published](https://github.com/xCerillion/CyrNava/releases/tag/v0.1.2). Start in a fresh terminal as your normal user. Never run the scripts with sudo. Keep the versioned script hash from a trusted copy of these instructions.
+
+Each script verifies the current GitHub owner and repository IDs and the latest stable immutable release. It checks the source asset URL, size, SHA-256 and source inventory. Only the exact archived v0.1.1 ZIP can carry its historical repository identity. GitHub and the reviewed publisher remain the trust anchors.
 
 ```bash
 set -eu
 umask 077
 work=$(mktemp -d)
 cd "$work"
-curl -fL --proto '=https' --proto-redir '=https' --max-time 120 -o install.sh https://github.com/74Cerillion/CyrNava/releases/download/v0.1.1/install.sh
-printf '%s  %s\n' 30af2ce1e4e57052056dc988adcf6322aebd3473f703f000ea741608501be2ce install.sh | sha256sum --check -
+curl -fL --proto '=https' --proto-redir '=https' --max-time 120 -o install.sh https://github.com/xCerillion/CyrNava/releases/download/v0.1.2/install.sh
+printf '%s  %s\n' d98627967d41aac9dd9df7a823466aed524f2756c4d8882200bb6cae0274471c install.sh | sha256sum --check -
 bash ./install.sh
 ```
 
@@ -28,15 +32,15 @@ bash ./install.sh
 
 ## Update an existing installation
 
-For an existing supported source-online desktop release, finish all edits and uploads, wait for **Saved**, then close every CyrNava window. Preserve a separate verified stopped-profile backup before upgrading. Keep the previous release and your system keyring. Run the following from a regular terminal.
+For an existing supported source-online desktop release, finish all edits and uploads, wait for **Saved**, then close every CyrNava window. Preserve a separate verified stopped-profile backup before upgrading. Keep the previous release and your system keyring. For v0.1.0 or v0.1.1, download the corrected v0.1.2 updater directly in a fresh terminal. Do not reuse a saved v0.1.1 script or edit any installed files.
 
 ```bash
 set -eu
 umask 077
 work=$(mktemp -d)
 cd "$work"
-curl -fL --proto '=https' --proto-redir '=https' --max-time 120 -o update.sh https://github.com/74Cerillion/CyrNava/releases/download/v0.1.1/update.sh
-printf '%s  %s\n' 923dc81ff76fffa220611dd536f66b57239fcca5ab10926426a2ff240029155a update.sh | sha256sum --check -
+curl -fL --proto '=https' --proto-redir '=https' --max-time 120 -o update.sh https://github.com/xCerillion/CyrNava/releases/download/v0.1.2/update.sh
+printf '%s  %s\n' af883dd51dd80e75450df36e6bf89e7eb3dbae59d73d518421d5c64e9fe3d524 update.sh | sha256sum --check -
 bash ./update.sh
 ```
 
@@ -78,7 +82,7 @@ CyrNava exports a private Markdown reading copy with associated screenshots, por
 
 ## Rebranding and existing installations
 
-The application is now **CyrNava**, formerly ENGAGE. The repository is [74Cerillion/CyrNava](https://github.com/74Cerillion/CyrNava); recommended local folder: `CyrNava`. See [the local migration guide](docs/migrate-to-cyrnava.md) before moving an existing checkout. `migrate_to_cyrnava.sh` supports dry run, verified backups, HTTPS/SSH remote preservation and safe re-execution. It refuses uncommitted changes and never pushes.
+The application is now **CyrNava**, formerly ENGAGE. The repository is [xCerillion/CyrNava](https://github.com/xCerillion/CyrNava); recommended local folder: `CyrNava`. See [the local migration guide](docs/migrate-to-cyrnava.md) before moving an existing checkout. `migrate_to_cyrnava.sh` supports dry run, verified backups, HTTPS/SSH remote preservation and safe re-execution. It refuses uncommitted changes and never pushes.
 
 Existing `engage/engage.sqlite3`, image files, browser keys (`engage.*`), program/state directories and `org.engage.*.desktop` filenames deliberately remain stable compatibility identifiers. This preserves notes, templates, drafts, appearance and existing icons without copying or deleting a live profile. Desktop/menu **display names** become CyrNava when reinstalled. New environment variables use `CYRNAVA_API_PORT`, `CYRNAVA_E2E_RELEASE` and `CYRNAVA_SUPERVISOR_SECRET`; their `ENGAGE_*` counterparts remain compatibility aliases. No schema or document migration is required for rebranding.
 
@@ -164,7 +168,7 @@ Install Node separately. If using **nvm** (a shell-based Node version manager, n
 From a fresh terminal:
 
 ```bash
-git clone https://github.com/74Cerillion/CyrNava.git CyrNava
+git clone https://github.com/xCerillion/CyrNava.git CyrNava
 cd CyrNava
 nvm install
 nvm use
@@ -309,4 +313,4 @@ No BlockNote XL package is used.
 
 ## Development
 
-See [testing](#testing), [architecture](docs/architecture.md) and the [changelog](CHANGELOG.md). The current native source-first release is described in the [release notes](docs/native-release-notes-v0.1.1.md).
+See [testing](#testing), [architecture](docs/architecture.md) and the [changelog](CHANGELOG.md). The current native source-first release is described in the [release notes](docs/native-release-notes-v0.1.2.md).

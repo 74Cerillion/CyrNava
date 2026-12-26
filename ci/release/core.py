@@ -783,7 +783,7 @@ def generate_repository(candidate, public, private, entry, url, *, deltas=False)
     report = {
         "format": 1,
         "purpose": "p5b-staging",
-        "repository": "74Cerillion/CyrNava",
+        "repository": policy()["repository"],
         "application_id": APP_ID,
         "version": policy()["version"],
         "architecture": "x86_64",

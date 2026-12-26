@@ -22,8 +22,11 @@ import hashlib, io, json, os, re, stat, sys, tempfile, urllib.request, zipfile
 from pathlib import Path
 from urllib.parse import urlsplit
 
-REPO = "74Cerillion/CyrNava"
-API = "https://api.github.com/repos/" + REPO + "/releases/latest"
+REPO = "xCerillion/CyrNava"
+REPO_API = "https://api.github.com/repos/" + REPO
+API = REPO_API + "/releases/latest"
+# Immutable pre-rename release. This pin never authorizes another tag.
+V011_SHA256 = "bfb9864640138814e30f40df7f214f5eb64fcbefe2f8ad28d31f7827e847598a"
 LIMIT = 32 * 1024**2
 
 def require(ok, message):
@@ -33,10 +36,11 @@ def require(ok, message):
 class Redirects(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         dest = urlsplit(newurl)
-        require(dest.scheme == "https" and dest.netloc in {
-            "release-assets.githubusercontent.com", "objects.githubusercontent.com",
-            "github.com", "api.github.com"
-        }, "Unexpected GitHub redirect.")
+        # Only asset downloads may move to GitHub's CDN. Repository APIs must be direct.
+        require(urlsplit(req.full_url).netloc != "api.github.com" and
+                dest.scheme == "https" and dest.netloc in {
+                    "release-assets.githubusercontent.com", "objects.githubusercontent.com"
+                }, "Unexpected GitHub redirect.")
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 def fetch(url, limit):
@@ -46,6 +50,10 @@ def fetch(url, limit):
         return data
 
 def download():
+    repo = json.loads(fetch(REPO_API, 1024**2))
+    require(type(repo["id"]) is int and repo["id"] == 1427661036 and
+            type(repo["owner"]["id"]) is int and repo["owner"]["id"] == 282789422 and
+            repo["full_name"] == REPO, "Unexpected GitHub repository or owner.")
     info = json.loads(fetch(API, 1024**2))
     tag = info["tag_name"]
     require(info["draft"] is False and info["prerelease"] is False and
@@ -57,7 +65,7 @@ def download():
     require(len(assets) == 1, "Missing or ambiguous source asset.")
     asset = assets[0]
     require(asset["browser_download_url"] == url and asset["state"] == "uploaded"
-            and 0 < asset["size"] <= LIMIT and re.fullmatch("sha256:[a-f0-9]{64}", asset.get("digest") or ""),
+            and type(asset["size"]) is int and 0 < asset["size"] <= LIMIT and re.fullmatch("sha256:[a-f0-9]{64}", asset.get("digest") or ""),
             "Missing verified GitHub asset metadata.")
     print("Downloading", tag, "from GitHub…", flush=True)
     data = fetch(url, asset["size"])
@@ -81,7 +89,12 @@ def unpack(data, dest, tag):
             with path.open("xb") as stream:
                 stream.write(archive.read(item))
     metadata = json.loads((dest / "packaging/native/source-release.json").read_bytes())
-    require(metadata["release_version"] == tag[1:] and metadata["repository"] == "https://github.com/" + REPO,
+    expected_repo = "https://github.com/" + REPO
+    if tag == "v0.1.1":
+        require(hashlib.sha256(data).hexdigest() == V011_SHA256, "Original v0.1.1 archive required.")
+        # Compare frozen metadata only. Never request a URL under the former name.
+        expected_repo = "https://github.com/74Cerillion/CyrNava"
+    require(metadata["release_version"] == tag[1:] and metadata["repository"] == expected_repo,
             "Source identity differs from GitHub release.")
     for name in ("packaging/native/distribution.py", "packaging/native/source_install.py"):
         require(hashlib.sha256((dest/name).read_bytes()).hexdigest() == metadata["source_files"][name],

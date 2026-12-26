@@ -506,15 +506,15 @@ class HostedExecutionTests(unittest.TestCase):
         self.context = {
             "GITHUB_ACTIONS": "true",
             "GITHUB_EVENT_NAME": "workflow_dispatch",
-            "GITHUB_REPOSITORY": "74Cerillion/CyrNava",
+            "GITHUB_REPOSITORY": "xCerillion/CyrNava",
             "GITHUB_REF": "refs/heads/desktop/p2-production-integration",
-            "GITHUB_ACTOR": "74Cerillion",
-            "GITHUB_TRIGGERING_ACTOR": "74Cerillion",
+            "GITHUB_ACTOR": "xCerillion",
+            "GITHUB_TRIGGERING_ACTOR": "xCerillion",
             "GITHUB_RUN_ATTEMPT": "1",
             "GITHUB_SHA": self.commit,
             "GITHUB_WORKFLOW_SHA": self.commit,
             "GITHUB_WORKFLOW_REF": (
-                "74Cerillion/CyrNava/.github/workflows/release.yml"
+                "xCerillion/CyrNava/.github/workflows/release.yml"
                 "@refs/heads/desktop/p2-production-integration"
             ),
         }

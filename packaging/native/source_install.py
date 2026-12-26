@@ -37,7 +37,7 @@ LOCKED_INPUTS = {
         "24876b72281d5427fc9c5c41cdb19a918815e9547e74c5eb4d2c93ac22e4a576"
     ),
     "frontend/package-lock.json": (
-        "5c89e99202d7bb69464d3b85356761ee607f8de759cd06b7e78f4da157717fa5"
+        "4f97875c759c2e2220e9cd1676ab763b16ee72b243b6cb85f87206d988c3e28a"
     ),
 }
 EXCLUDED = {
@@ -84,7 +84,7 @@ ROOT_FILES = (
     "BACKUP_RESTORE.md",
     "install_cyrnava.sh",
     "CHANGELOG.md",
-    "docs/native-release-notes-v0.1.1.md",
+    "docs/native-release-notes-v0.1.2.md",
     "install.sh",
     "update.sh",
     "desktop/install_engine.py",
@@ -182,7 +182,7 @@ def verified_source(root):
     )
     require(
         metadata.get("target") == TARGET
-        and metadata.get("repository") == "https://github.com/74Cerillion/CyrNava",
+        and metadata.get("repository") == "https://github.com/xCerillion/CyrNava",
         "Source target/repository mismatch",
     )
     files = source_files(root)

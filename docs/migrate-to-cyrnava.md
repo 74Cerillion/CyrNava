@@ -2,6 +2,21 @@
 
 The GitHub repository is already renamed. This procedure changes only your local checkout folder and `origin`. It does not rename anything on GitHub, push, install the app automatically, move notes, or change global VS Code settings.
 
+## GitHub account rename only
+
+For an existing CyrNava checkout, confirm the remote belongs to this project and has no separate push URL or URL rewrite. Update its origin directly from inside the checkout. No profile migration or folder move is required.
+
+```bash
+git remote -v
+git remote set-url origin https://github.com/xCerillion/CyrNava.git
+git remote get-url --push origin
+git -c http.followRedirects=false ls-remote --symref origin HEAD
+```
+
+Only use an independently trusted local checkout and virtual environment. A historical remote spelling does not establish trust. Never fetch from the former owner.
+
+The full migration below is for legacy project folders. It accepts the former account spelling as input only and writes the canonical owner while preserving the Git transport.
+
 ## Before running
 
 Review and commit the rebranding changes yourself. The script refuses staged, unstaged and ordinary untracked changes; it never stages, commits, stashes, resets or discards them. Relevant ignored configuration such as `.env` is included in its private source archive. Backups are unencrypted and must remain outside Git and storage you do not trust.
@@ -105,8 +120,8 @@ Substitute your saved port from `engage-application/config.json` if different; p
 
 Stop all app/development processes and close VS Code first. Retain the migrated checkout and every backup. No data rollback is normally required: the profile path and schema never changed. Do not replace newer notes with an older backup merely to restore the old folder name.
 
-To reverse only the directory/remote change, read `migration.json`, verify the recorded original path is absent and verify the new checkout contains your work. From a terminal outside it, move it back with `mv -T --no-clobber`, verify the original now exists and the new path is absent, then set `origin` to the recorded previous URL. Rebuild its venv again at the restored path. These are manual review steps, not an automatic destructive rollback.
+To reverse only the directory change, read `migration.json`, verify the recorded original path is absent and verify the new checkout contains your work. From a terminal outside it, move it back with `mv -T --no-clobber`, verify the original now exists and the new path is absent, and keep the canonical `origin`. Rebuild its venv again at the restored path. These are manual review steps, not an automatic destructive rollback.
 
-Alternatively, verify `repository.tar.sha256` with `sha256sum -c` from the backup directory, create a **new, private, empty** recovery directory outside Git, and extract your trusted `repository.tar` there. Inspect Git status/HEAD/configuration before using it. That archive represents the reviewed source immediately before the move; it does not undo the rebranding commit. Dependency environments must be rebuilt. Earlier installed application releases are retained by the installer; selecting one for program rollback is separate from source migration and does not require deleting the profile.
+Alternatively, verify `repository.tar.sha256` with `sha256sum -c` from the backup directory, create a **new, private, empty** recovery directory outside Git, and extract your trusted `repository.tar` there. Inspect Git status/HEAD/configuration before using it. Set and verify the canonical fetch and push URLs using the account rename procedure above before any network operation. That archive represents the reviewed source immediately before the move; it does not undo the rebranding commit. Dependency environments must be rebuilt. Earlier installed application releases are retained by the installer; selecting one for program rollback is separate from source migration and does not require deleting the profile.
 
 If data recovery is actually needed, follow [BACKUP_RESTORE.md](../BACKUP_RESTORE.md) and restore `profile.engage-backup` to a **new** profile. Preserve the current profile, inspect both copies and deliberately choose which to launch. Never extract over an existing checkout or restore over existing application data.

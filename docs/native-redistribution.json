@@ -582,7 +582,7 @@
     "runtime_lock_entries_noticed": 75,
     "accepted_notice_sha256": "537b1c55708dfe45c0a8af76b4c86252fee70f4f0eccfd55d61d52b7f1be8be5",
     "prepared_notice_sha256": "d781390a1c65d262d20880764b3b0aa34376ae19a06b1bd5e73ff978c5f9ea61",
-    "lock_sha256": "5c89e99202d7bb69464d3b85356761ee607f8de759cd06b7e78f4da157717fa5",
+    "lock_sha256": "4f97875c759c2e2220e9cd1676ab763b16ee72b243b6cb85f87206d988c3e28a",
     "generated_runtime_notices": [
       {
         "source_member": "vite/LICENSE.md",

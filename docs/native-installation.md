@@ -2,13 +2,19 @@
 
 ## Current source-first native installation
 
-Use the [v0.1.1 public entry points](../README.md#fresh-installation) from
-[GitHub Releases](https://github.com/74Cerillion/CyrNava/releases).
-For each invocation the script requests GitHub's latest release, requires a
-stable immutable tag and verifies the official SHA-256 and exact size of the
-named source ZIP. A draft, prerelease, moving branch or missing digest fails
-closed. Keep the printed private source directory for recovery. Verify the
-script against the reviewed release before execution.
+Start with the [current entry-point instructions](../README.md#fresh-installation).
+The project is maintained by Cerillion at [xCerillion/CyrNava](https://github.com/xCerillion/CyrNava).
+Use [GitHub Releases](https://github.com/xCerillion/CyrNava/releases) for published
+assets. The scripts attached to v0.1.1 predate the rename. Keep those originals
+only for provenance. Use the [v0.1.2 scripts](https://github.com/xCerillion/CyrNava/releases/tag/v0.1.2) for new downloads.
+The desktop does not poll GitHub. Existing installations need no account,
+workspace, AppArmor or launcher migration for this rename.
+
+The updated entry points require GitHub repository ID 1427661036 and owner
+ID 282789422 at the canonical API address. Repository redirects are refused.
+Only asset downloads may follow HTTPS redirects to approved GitHub content
+hosts. Draft, prerelease, mutable or incomplete releases fail verification.
+Keep the verified private source directory for recovery.
 
 Supported target: Ubuntu 26.04 x86_64 / GNOME Wayland, ordinary system
 `/usr/bin/python3.14`, Node 24.x and npm 11.x for installation/build only,
@@ -20,7 +26,10 @@ No Node/npm server is used at runtime. Optional Google authentication opens the 
 
 For exact v0.1.1 maintenance use the reviewed tag and the named
 `CyrNava-v0.1.1-source.zip` asset, verified against SHA256SUMS. The scripts
-download this asset automatically when v0.1.1 is latest. Each later use of a
+download this asset automatically when v0.1.1 is latest. Its historical
+repository field is accepted only for the original SHA-256
+`bfb9864640138814e30f40df7f214f5eb64fcbefe2f8ad28d31f7827e847598a`.
+For later releases the source metadata must name the canonical repository. Each later use of a
 public script selects the latest published stable release. GitHub and the
 reviewed publisher supply initial trust. A co-located hash alone cannot
 authenticate an untrusted script. Never refresh the inventory to bypass drift.
@@ -177,12 +186,12 @@ then uses the accepted N3 stopped-client audit/checkpoint/journal/activation eng
 It refuses active locks, changed installed code/providers, incompatible schema or
 consumer inputs, trust-mode transitions, changed same-version updates and
 insufficient space. In addition to identical consumers, the updater recognizes
-only the reviewed 0.1.0 to 0.1.1 FF-027 source transition. Both source contracts
-and packaged application inventories are pinned. Generated build identity must
-match. This pair includes a frontend version label change and its regression
-test. Only the application version in the npm lock changed. Other source pairs
-still require identical frontend inputs. Schema 5, the local storage contract,
-Qt, dependencies and bootstrap stay unchanged.
+the reviewed v0.1.0 to v0.1.1 transition and direct upgrades from either
+reviewed build to v0.1.2. Both source contracts and packaged application
+inventories are pinned for each transition. Generated build identity must
+match. Only the application version in the npm lock changed for v0.1.2.
+Other source pairs still require identical frontend inputs. Schema 5, the
+local storage contract, Qt, dependencies and bootstrap stay unchanged.
 The inventory detects drift. Authenticate the reviewed source independently.
 
 For a source-online upgrade, while the application and profile locks are

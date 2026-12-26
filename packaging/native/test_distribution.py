@@ -7,6 +7,7 @@ import os
 import subprocess
 import tempfile
 import unittest
+import urllib.request
 import zipfile
 from pathlib import Path
 from unittest.mock import patch
@@ -24,6 +25,13 @@ def bootstrap(action):
     return namespace
 
 
+REPOSITORY = {
+    "id": 1427661036,
+    "full_name": "xCerillion/CyrNava",
+    "owner": {"id": 282789422},
+}
+
+
 def release(payload):
     name = "CyrNava-v0.1.1-source.zip"
     return {
@@ -37,7 +45,7 @@ def release(payload):
                 "state": "uploaded",
                 "size": len(payload),
                 "digest": "sha256:" + hashlib.sha256(payload).hexdigest(),
-                "browser_download_url": "https://github.com/74Cerillion/CyrNava/releases/download/v0.1.1/"
+                "browser_download_url": "https://github.com/xCerillion/CyrNava/releases/download/v0.1.1/"
                 + name,
             }
         ],
@@ -69,10 +77,68 @@ class DistributionTests(unittest.TestCase):
             update,
         )
 
-    def download(self, info, body):
-        replies = iter((json.dumps(info).encode(), body))
+    def download(self, info, body, repo=REPOSITORY):
+        replies = iter((json.dumps(repo).encode(), json.dumps(info).encode(), body))
         with patch.dict(self.entry, fetch=lambda *_: next(replies)):
             return self.entry["download"]()
+
+    def test_canonical_identity_and_direct_api(self):
+        base = "https://api.github.com/repos/xCerillion/CyrNava"
+        self.assertEqual(self.entry["REPO_API"], base)
+        self.assertEqual(self.entry["API"], base + "/releases/latest")
+        for change in (
+            {"id": 1},
+            {"id": 1427661036.0},
+            {"owner": {"id": 2}},
+            {"owner": {"id": 282789422.0}},
+            {"full_name": "other/CyrNava"},
+        ):
+            with self.subTest(change=change), self.assertRaises(SystemExit):
+                self.download(release(b"ok"), b"ok", {**REPOSITORY, **change})
+        redirect = self.entry["Redirects"]().redirect_request
+        cdn = "https://release-assets.githubusercontent.com/download"
+        asset = release(b"x")["assets"][0]["browser_download_url"]
+        req = urllib.request.Request(asset)
+        for url in (base, self.entry["API"]):
+            with self.assertRaises(SystemExit):
+                redirect(urllib.request.Request(url), None, 302, "", {}, cdn)
+        with self.assertRaises(SystemExit):
+            redirect(req, None, 302, "", {}, asset.replace("xCerillion", "74Cerillion"))
+        self.assertEqual(redirect(req, None, 302, "", {}, cdn).full_url, cdn)
+
+    def test_pre_rename_identity_only_for_pinned_v011(self):
+        def archive(owner, version):
+            buf = io.BytesIO()
+            files = {
+                "packaging/native/distribution.py": b"pass",
+                "packaging/native/source_install.py": b"pass",
+            }
+            metadata = {
+                "repository": f"https://github.com/{owner}/CyrNava",
+                "release_version": version,
+                "source_files": {
+                    k: hashlib.sha256(v).hexdigest() for k, v in files.items()
+                },
+            }
+            with zipfile.ZipFile(buf, "w") as z:
+                for k, v in {
+                    **files,
+                    "packaging/native/source-release.json": json.dumps(metadata),
+                }.items():
+                    item = zipfile.ZipInfo(k)
+                    item.external_attr = 0o100600 << 16
+                    z.writestr(item, v)
+            return buf.getvalue()
+
+        legacy = archive("74Cerillion", "0.1.1")
+        unpack = self.entry["unpack"]
+        with self.assertRaises(SystemExit):
+            unpack(legacy, self.base / "untrusted", "v0.1.1")
+        with patch.dict(self.entry, V011_SHA256=hashlib.sha256(legacy).hexdigest()):
+            unpack(legacy, self.base / "pinned", "v0.1.1")
+            with self.assertRaises(SystemExit):
+                unpack(archive("74Cerillion", "0.1.2"), self.base / "old", "v0.1.2")
+            unpack(archive("xCerillion", "0.1.2"), self.base / "next", "v0.1.2")
 
     def test_stable_asset(self):
         self.assertEqual(self.download(release(b"ok"), b"ok"), ("v0.1.1", b"ok"))
@@ -96,6 +162,7 @@ class DistributionTests(unittest.TestCase):
             ("digest", None),
             ("state", "new"),
             ("size", -1),
+            ("size", 2.0),
             ("browser_download_url", "http://example.invalid"),
         ):
             info = release(b"ab")

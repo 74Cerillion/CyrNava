@@ -8,7 +8,7 @@ import urllib.request
 
 from core import ROOT, Rejected, call, ci_eligibility, policy, require, sha
 
-PREFIX = "https://api.github.com/repos/74Cerillion/CyrNava/"
+PREFIX = "https://api.github.com/repos/xCerillion/CyrNava/"
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):

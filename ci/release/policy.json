@@ -1,7 +1,7 @@
 {
   "format": 1,
   "production_enabled": false,
-  "repository": "74Cerillion/CyrNava",
+  "repository": "xCerillion/CyrNava",
   "repository_id": 1427661036,
   "application_id": "io.github._74Cerillion.CyrNava",
   "architecture": "x86_64",
@@ -9,7 +9,7 @@
   "version": "0.1.0",
   "environment": "p5b-staging",
   "authorization_model": "single-maintainer-manual-staging",
-  "staging_owner": "74Cerillion",
+  "staging_owner": "xCerillion",
   "workflow_branch": "desktop/p2-production-integration",
   "ci_workflow_id": 402398273,
   "ci_workflow_path": ".github/workflows/ci.yml",

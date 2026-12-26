@@ -11,7 +11,9 @@ fi
 command -v git >/dev/null || { echo 'Git is required.' >&2; exit 1; }
 # Verify the expected owner/project before executing its local Python environment.
 origin=$(git -C "$1" config --local --get-all remote.origin.url)
-[[ $origin =~ ^(https://github\.com/|git@github\.com:|ssh://git@github\.com/)74Cerillion/(CyrNava|PEngage_Pentest-Engagement-Manager-)(\.git)?/?$ ]] || { echo 'Unrecognized repository origin; stopped.' >&2; exit 1; }
+shopt -s nocasematch
+[[ $origin =~ ^(https://github\.com/|git@github\.com:|ssh://git@github\.com/)(74Cerillion|xCerillion)/(CyrNava|PEngage_Pentest-Engagement-Manager-)(\.git)?/?$ ]] || { echo 'Unrecognized repository origin; stopped.' >&2; exit 1; }
+shopt -u nocasematch
 runtime="$1/backend/.venv/bin/python"
 [[ -x $runtime ]] || { echo 'Rebuild backend/.venv with Python 3.12 and requirements.txt first.' >&2; exit 1; }
 exec "$runtime" - "$@" <<'PY'
@@ -75,11 +77,18 @@ def main():
     for name in ('MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'rebase-merge', 'rebase-apply'):
         require(not (source / '.git' / name).exists(), 'Finish the current Git operation first.')
     original = git('config', '--local', '--get-all', 'remote.origin.url')
-    require('\n' not in original and git('remote', 'get-url', 'origin') == original, 'Multiple URLs or URL rewrites require manual review.')
+    def direct(name, expected, *options):
+        return all(git(*options, 'remote', 'get-url', *mode, '--all', name) == expected
+                   for mode in ((), ('--push',)))
     require(subprocess.run(['git', '-C', str(source), 'config', '--get-all', 'remote.origin.pushurl'], capture_output=True).returncode == 1, 'An explicit push URL requires manual review; authentication will not be changed.')
-    match = re.fullmatch(r'(https://github\.com/|git@github\.com:|ssh://git@github\.com/)74Cerillion/(CyrNava|PEngage_Pentest-Engagement-Manager-)(?:\.git)?/?', original)
-    require(match, 'Origin is not a recognized 74Cerillion CyrNava/previous-project GitHub URL.')
-    updated = match[1] + '74Cerillion/CyrNava.git'
+    require('\n' not in original and direct('origin', original), 'Multiple URLs or URL rewrites require manual review.')
+    match = re.fullmatch(r'(https://github\.com/|git@github\.com:|ssh://git@github\.com/)(?:74Cerillion|xCerillion)/(CyrNava|PEngage_Pentest-Engagement-Manager-)(?:\.git)?/?', original, flags=re.IGNORECASE | re.ASCII)
+    require(match, 'Unrecognized CyrNava origin. Check the GitHub owner and repository.')
+    updated = match[1] + 'xCerillion/CyrNava.git'
+    # Append a command-scoped second URL to the existing remote. Check both
+    # effective URL lists without editing the checkout or opening a connection.
+    require(direct('origin', original + '\n' + updated, '-c', 'remote.origin.url=' + updated),
+            'The new URL is rewritten by Git. Review fetch and push configuration.')
     print(f'Previous origin: {original}\nUpdated origin: {updated}', flush=True)
     package = json.loads((source / 'frontend/package.json').read_text())
     require(package.get('name') == 'cyrnava' and (source / 'desktop/install.py').is_file() and (source / 'backend/app/backup.py').is_file(), 'Rebranded CyrNava source is required. Review/commit the implementation first.')
@@ -169,7 +178,7 @@ def main():
         source = destination
         subprocess.run(['git', '-C', str(source), 'remote', 'set-url', 'origin', updated], check=True)
         require(git('rev-parse', 'HEAD') == head and git('symbolic-ref', '--short', 'HEAD') == branch, 'HEAD/branch verification failed; consult the retained backup.')
-        require(git('remote', 'get-url', 'origin') == updated and not git('status', '--porcelain=v1', '--untracked-files=all'), 'Final origin/status verification failed; consult the retained backup.')
+        require(direct('origin', updated) and not git('status', '--porcelain=v1', '--untracked-files=all'), 'Final origin/status verification failed; consult the retained backup.')
         record['complete'] = True
         (backup / 'migration.json').write_text(json.dumps(record, indent=2) + '\n')
         print(f'Verification: HEAD and branch preserved; Git clean; origin updated.\nFinal path: {destination}\nBackup retained: {backup}\nApplication data: unchanged, backed up if present.\nNext: reopen VS Code, rebuild backend/.venv at its new path, then reinstall the desktop app. No push or installation was performed.', flush=True)

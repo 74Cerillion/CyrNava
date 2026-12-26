@@ -146,6 +146,11 @@ FF027_PAIR = (
         "a1a262424e60c4ad7c1674e4bc2ced1c1d36a0eb4a6bd9515e9bc3cd9a42ac99",
     ),
 )
+IDENTITY_RELEASE = (
+    "0.1.2",
+    "9c1926af31c715152b77fc8cc0cdd115a95ba335f46eb686b37501d25ca98975",
+    "6cc4de1cab4aef8a190bf458d3756d27b9c9a5e26282b840f3e6a29ef2a358a1",
+)
 IDENTITY = "application/desktop/native/build_identity.py"
 
 
@@ -171,7 +176,7 @@ def source_binding(manifest):
 
 
 def compatible(engine, old, new):
-    """Allow identical consumers or the exact reviewed schema-5 source pair."""
+    """Allow identical consumers or only explicitly reviewed schema-5 transitions."""
     engine.require(
         new.get("maintenance") == CONTRACT, "Unsupported maintenance contract"
     )
@@ -191,10 +196,14 @@ def compatible(engine, old, new):
     reviewed = False
     if source_mode:
         if old.get("source_contract") != new.get("source_contract"):
+            pair = (source_binding(old), source_binding(new))
             engine.require(
                 old.get("maintenance") == CONTRACT
                 and IDENTITY in old["files"]
-                and (source_binding(old), source_binding(new)) == FF027_PAIR,
+                and (
+                    pair == FF027_PAIR
+                    or (pair[0] in FF027_PAIR and pair[1] == IDENTITY_RELEASE)
+                ),
                 "Unreviewed source inputs for this update",
             )
             reviewed = True
